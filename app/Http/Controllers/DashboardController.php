@@ -36,49 +36,75 @@ class DashboardController extends Controller
             abort(403, 'Unauthorized to view general CMS dashboard.');
         }
 
+        $fiveDaysAgo = now()->subDays(5)->toDateTimeString();
+
         $summary = Complaint::selectRaw("
             COUNT(*) as total,
-            SUM(CASE WHEN complaint_status = 0 AND (department_id IS NULL OR created_at >= DATE_SUB(NOW(), INTERVAL 5 DAY)) THEN 1 ELSE 0 END) as fresh,
-            SUM(CASE WHEN complaint_status = 0 AND department_id > 0 AND assigned_at < DATE_SUB(NOW(), INTERVAL 5 DAY) THEN 1 ELSE 0 END) as overdue,
+            SUM(CASE WHEN complaint_status = 0 AND (department_id IS NULL OR created_at >= ?) THEN 1 ELSE 0 END) as fresh,
+            SUM(CASE WHEN complaint_status = 0 AND department_id > 0 AND assigned_at < ? THEN 1 ELSE 0 END) as overdue,
             SUM(CASE WHEN complaint_status = 0 THEN 1 ELSE 0 END) as pending,
             SUM(CASE WHEN complaint_status = 1 THEN 1 ELSE 0 END) as resolved,
             SUM(CASE WHEN complaint_status = 2 THEN 1 ELSE 0 END) as rejected,
-            SUM(CASE WHEN complaint_status = 3 THEN 1 ELSE 0 END) as reopen
-        ")
+            SUM(CASE WHEN complaint_status = 3 THEN 1 ELSE 0 END) as reopen,
+            SUM(CASE WHEN complaint_status = 5 THEN 1 ELSE 0 END) as awaiting_verification
+        ", [$fiveDaysAgo, $fiveDaysAgo])
         ->roleFilter($user)
         ->filter($request);
         
         $summary = $summary->first();
+        $showVerificationCard = $user->hasRole('Super Admin')
+            || $user->hasAnySupervisedSources()
+            || ((int) ($summary->awaiting_verification ?? 0) > 0);
 
         if ($user->can('Department Complaint Charts')) {
-            // $departments = Department::withCount('pending_complaints', 'resolved_complaints')->get();
-            
             $departments = Department::withCount([
-                    // Existing relations
-                    'pending_complaints',
-                    'resolved_complaints',
+                    'pending_complaints' => function ($query) use ($user) {
+                        $query->roleFilter($user);
+                    },
+                    'resolved_complaints' => function ($query) use ($user) {
+                        $query->roleFilter($user);
+                    },
 
                     // Fresh complaints
-                    'complaints as fresh_complaints_count' => function ($query) {
-                        $query->where('complaint_status', 0)
-                            ->where(function ($q) {
+                    'complaints as fresh_complaints_count' => function ($query) use ($user, $fiveDaysAgo) {
+                        $query->roleFilter($user)
+                            ->where('complaint_status', 0)
+                            ->where(function ($q) use ($fiveDaysAgo) {
                                 $q->whereNull('department_id')
-                                    ->orWhere('created_at', '>=', DB::raw('DATE_SUB(NOW(), INTERVAL 5 DAY)'));
+                                    ->orWhere('created_at', '>=', $fiveDaysAgo);
                             });
                     },
 
                     // Overdue complaints
-                    'complaints as overdue_complaints_count' => function ($query) {
-                        $query->where('complaint_status', 0)
+                    'complaints as overdue_complaints_count' => function ($query) use ($user, $fiveDaysAgo) {
+                        $query->roleFilter($user)
+                            ->where('complaint_status', 0)
                             ->where('department_id', '>', 0)
-                            ->where('assigned_at', '<', DB::raw('DATE_SUB(NOW(), INTERVAL 5 DAY)'));
+                            ->where('assigned_at', '<', $fiveDaysAgo);
                     },
                 ])
                 ->get();
-                // dd($departments->toArray());
         }
         if ($user->can('Source Complaint Charts')) {
-            $sources = Source::withCount('pending_complaints', 'resolved_complaints')->get();
+            $sourcesQuery = Source::withCount([
+                'pending_complaints' => function ($query) use ($user) {
+                    $query->roleFilter($user);
+                },
+                'resolved_complaints' => function ($query) use ($user) {
+                    $query->roleFilter($user);
+                },
+            ]);
+
+            if (!$user->hasUnrestrictedCmsComplaintAccess()) {
+                $allowedSourceIds = array_unique(array_filter(array_merge(
+                    $user->source_id ? [(int) $user->source_id] : [],
+                    $user->activeSupervisedSourceIds(),
+                    $user->inFlightSupervisedSourceIds()
+                )));
+                $sourcesQuery->whereIn('id', !empty($allowedSourceIds) ? $allowedSourceIds : [-1]);
+            }
+
+            $sources = $sourcesQuery->get();
         }
 
         return view('dashboard', get_defined_vars());

@@ -19,6 +19,30 @@
                             <span class="pcoded-mtext">Complaints</span>
                         </a>
                     </li>
+
+                    @php
+                        $navUser = auth()->user();
+                        $showVerificationNav = $navUser && ($navUser->hasRole('Super Admin') || $navUser->hasAnySupervisedSources());
+                        $pendingVerificationsNavCount = 0;
+                        if ($showVerificationNav) {
+                            $pendingVerificationsNavCount = \App\Models\Complaint::where('complaint_status', \App\Models\Complaint::STATUS_AWAITING_VERIFICATION)
+                                ->roleFilter($navUser)
+                                ->count();
+                        }
+                    @endphp
+                    @if($showVerificationNav)
+                        <li class="nav-item">
+                            <a href="{{ route('complaints.index', ['status' => 5, 'date' => 'all']) }}" class="nav-link ">
+                                <span class="pcoded-micon"><i class="feather icon-shield"></i></span>
+                                <span class="pcoded-mtext">
+                                    Pending Verifications
+                                    @if($pendingVerificationsNavCount > 0)
+                                        <span class="pcoded-badge badge bg-warning text-dark">{{ $pendingVerificationsNavCount }}</span>
+                                    @endif
+                                </span>
+                            </a>
+                        </li>
+                    @endif
                 @endcanany
 
                 @canany(['Land Revenue Matters Access', 'Revenue Matters Access'])

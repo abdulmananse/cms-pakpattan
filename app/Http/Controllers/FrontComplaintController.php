@@ -11,6 +11,7 @@ use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Session;
 use Illuminate\Support\Facades\Hash;
 
@@ -115,7 +116,9 @@ class FrontComplaintController extends Controller
 
         $beforeLink = $beforeImage = $afterLink = $afterImage = NULL;
         if($complaint) {
-            if ($complaint->complaint_status == 0 && $complaint->approved_by == NULL) {
+            if ($complaint->complaint_status == 5) {
+                $message = 'Respected Citizen, your complaint resolution is currently under supervisor verification.';
+            } elseif ($complaint->complaint_status == 0 && $complaint->approved_by == NULL) {
                 $message = 'Respected Citizen, your complaint is in process and will be resolved very soon.';
             } elseif ($complaint->complaint_status == 0 && $complaint->approved_by != NULL && $complaint->assigned_by == NULL) {
                 $message = 'Your complaint has been approved by the admin.';
@@ -179,10 +182,17 @@ class FrontComplaintController extends Controller
      */
     public function show(Complaint $complaint)
     {
+        Gate::authorize('view', $complaint);
+
         return view('front-complaints.show', get_defined_vars());
     }
 
     public function submitFeedback(Request $request, Complaint $complaint) {
+        if ((int) $complaint->complaint_status !== Complaint::STATUS_RESOLVED) {
+            Session::flash('error', 'Feedback can only be submitted once your complaint is officially resolved.');
+            return redirect()->route('complaint.show', $complaint->uuid);
+        }
+
         $request->validate([
             'feedback_type' => 'required|string',
             'feedback' => 'nullable|required_if:feedback_type,Not Satisfied,Other|string|max:500',

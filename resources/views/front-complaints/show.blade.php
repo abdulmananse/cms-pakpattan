@@ -205,6 +205,17 @@
                         </tr>
                         @endif
 
+                        @if($complaint->complaint_status == 5)
+                        <tr class="border-b border-gray-200 dark:border-gray-700">
+                            <th scope="row" class="px-6 py-4 font-medium text-gray-900 whitespace-nowrap bg-gray-50 dark:text-white dark:bg-gray-800">
+                                Verification Status
+                            </th>
+                            <td class="px-6 py-4 text-blue-700 font-medium" colspan="3">
+                                Your complaint resolution is currently under supervisor verification. Resolution details and supporting evidence will be visible once final approval is completed.
+                            </td>
+                        </tr>
+                        @endif
+
                         @if($complaint->complaint_status == 1 || $complaint->complaint_status == 3)
                         <tr class="border-b border-gray-200 dark:border-gray-700">
                             <th scope="row" class="px-6 py-4 font-medium text-gray-900 whitespace-nowrap bg-gray-50 dark:text-white dark:bg-gray-800">

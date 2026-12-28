@@ -35,7 +35,9 @@
                                     <span class="px-2 py-1 rounded-full text-xs 
                                         {{ $complaint->complaint_status == 0 ? 'bg-yellow-100 text-yellow-800' : '' }}
                                         {{ $complaint->complaint_status == 1 ? 'bg-green-100 text-green-800' : '' }}
-                                        {{ $complaint->complaint_status == 2 ? 'bg-red-100 text-red-800' : '' }}">
+                                        {{ $complaint->complaint_status == 2 ? 'bg-red-100 text-red-800' : '' }}
+                                        {{ $complaint->complaint_status == 3 ? 'bg-orange-100 text-orange-800' : '' }}
+                                        {{ $complaint->complaint_status == 5 ? 'bg-blue-100 text-blue-800' : '' }}">
                                         {{ getComplaintStatus($complaint->complaint_status) }}
                                     </span>
                                 </td>

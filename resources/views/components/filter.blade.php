@@ -29,7 +29,7 @@
         @if($status == 'true')
             <div class="col-xxl-{{ $col }} col-md-3 main-div">
                 <div class="label-float p-0">
-                    {{ html()->select('status[]', ['99' => 'Pending', '0' => 'Fresh', '4' => 'Overdue', '1' => 'Resolved', '3' => 'Reopen', '2' => 'Rejected'], explode(',', request()->status))->class('form-select status_ids select2')->multiple() }}
+                    {{ html()->select('status[]', ['99' => 'Pending', '0' => 'Fresh', '4' => 'Overdue', '5' => 'Awaiting Verification', '6' => 'Returned for Revision', '1' => 'Resolved', '3' => 'Reopen', '2' => 'Rejected'], explode(',', request()->status))->class('form-select status_ids select2')->multiple() }}
                 </div>
             </div>
         @endif

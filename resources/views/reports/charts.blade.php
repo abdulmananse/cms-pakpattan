@@ -172,7 +172,7 @@
         Highcharts.chart('ComplaintsByStatusColumnChart', {
             chart: {type: 'column'},
             title: {text: ''},
-            xAxis: {categories: ['Fresh', 'Overdue', 'Resolved', 'Reopen', 'Rejected']},
+            xAxis: {categories: ['Fresh', 'Overdue', 'Awaiting Verification', 'Resolved', 'Reopen', 'Rejected']},
             yAxis: {title: { text: '(#)' }},
             legend: { enabled: false },
             series: [{
@@ -180,6 +180,7 @@
                 data: [
                     { y: {{ $summary->fresh }}, color: '#FFC107' }, // Fresh - yellow
                     { y: {{ $summary->overdue }}, color: '#F44336' }, // Overdue - red
+                    { y: {{ (int) ($summary->awaiting_verification ?? 0) }}, color: '#4680FF' }, // Awaiting Verification - blue
                     { y: {{ $summary->resolved }}, color: '#4CAF50' }, // Resolved - green
                     { y: {{ $summary->reopen }}, color: '#FF9800' },   // Reopened - orange
                     { y: {{ $summary->rejected }}, color: '#8BC34A' }    // Rejected - light green

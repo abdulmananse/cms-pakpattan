@@ -64,6 +64,63 @@ class User extends Authenticatable
         return $this->belongsToMany(Department::class, 'department_user', 'user_id', 'department_id');
     }
 
+    public function supervisedSources()
+    {
+        return $this->hasMany(Source::class, 'primary_supervisor_id');
+    }
+
+    /**
+     * Source IDs where this user is primary supervisor and verification is actively enabled.
+     *
+     * @return array<int>
+     */
+    public function activeSupervisedSourceIds(): array
+    {
+        return Source::where('primary_supervisor_id', $this->id)
+            ->where('requires_verification', true)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
+    /**
+     * Source IDs where this user is primary supervisor, verification was disabled,
+     * yet in-flight status=5 complaints still require review.
+     *
+     * @return array<int>
+     */
+    public function inFlightSupervisedSourceIds(): array
+    {
+        return Source::where('primary_supervisor_id', $this->id)
+            ->where('requires_verification', false)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
+    /**
+     * Determine whether user has any assigned source as primary supervisor
+     * (either actively enabled or holding pending verification cases).
+     */
+    public function hasAnySupervisedSources(): bool
+    {
+        return Source::where('primary_supervisor_id', $this->id)
+            ->where(function ($q) {
+                $q->where('requires_verification', true)
+                    ->orWhereHas('awaiting_verification_complaints');
+            })
+            ->exists();
+    }
+
+    /**
+     * Unrestricted General CMS roles that have always seen all General CMS complaints.
+     */
+    public function hasUnrestrictedCmsComplaintAccess(): bool
+    {
+        return $this->hasAnyRole(['Super Admin', 'Admin', 'Control Room'])
+            || in_array($this->role, ['Super Admin', 'Admin', 'Control Room'], true);
+    }
+
     public function getOfficialLabelAttribute(): string
     {
         $designation = $this->designation ? " ({$this->designation})" : '';

@@ -103,7 +103,9 @@ class UserController extends Controller
         $selectedDepartments = $selectedPermissions = null;
         $selectedRoles = [];
 
-        $permissions = Permission::where('name', 'Complaints Transfer')->pluck('name', 'id');
+        $permissions = Permission::whereIn('name', ['Complaints Transfer', 'Complaints Verify Resolution'])
+            ->orderBy('name')
+            ->pluck('name', 'id');
 
         return view('users.create', get_defined_vars());
     }
@@ -183,7 +185,9 @@ class UserController extends Controller
         
         $selectedDepartments = $user->departments->pluck('id')->toArray();
         
-        $permissions = Permission::where('name', 'Complaints Transfer')->pluck('name', 'id');
+        $permissions = Permission::whereIn('name', ['Complaints Transfer', 'Complaints Verify Resolution'])
+            ->orderBy('name')
+            ->pluck('name', 'id');
         $selectedPermissions = $user->permissions->pluck('id')->toArray();
 
         return view('users.edit', get_defined_vars());
@@ -212,9 +216,19 @@ class UserController extends Controller
         
         if ($request->filled('permission_ids')) {
             $permissions = Permission::whereIn('id', $request->permission_ids)->get();
-            $user->givePermissionTo($permissions);
+            $user->syncPermissions($permissions);
         } else {
             $user->permissions()->detach();
+        }
+
+        // Preserve verification permission if user is currently an active primary supervisor
+        if ($user->hasAnySupervisedSources() && !$user->can('Complaints Verify Resolution')) {
+            $verifyPerm = Permission::where('name', 'Complaints Verify Resolution')
+                ->where('guard_name', 'web')
+                ->first();
+            if ($verifyPerm) {
+                $user->givePermissionTo($verifyPerm);
+            }
         }
 
         if ($request->filled('mobile')) {
@@ -246,6 +260,15 @@ class UserController extends Controller
     public function destroy(User $user)
     {
         if ($user) {
+            if ($user->hasAnySupervisedSources()) {
+                return $this->sendResponse(
+                    false,
+                    'Cannot delete this user because they are currently assigned as the primary supervisor for one or more complaint sources. Please reassign the supervisor first.',
+                    [],
+                    422
+                );
+            }
+
             $user->delete();
             return $this->sendResponse(true, 'User deleted successfully.');
         }
@@ -262,6 +285,15 @@ class UserController extends Controller
     public function updateStatus(User $user)
     {
         if ($user) {
+            if ($user->is_active && $user->hasAnySupervisedSources()) {
+                return $this->sendResponse(
+                    false,
+                    'Cannot deactivate this user because they are currently assigned as the primary supervisor for one or more complaint sources. Please reassign the supervisor first.',
+                    [],
+                    422
+                );
+            }
+
             $user->is_active = !$user->is_active;
             $user->save();
             return $this->sendResponse(true, 'User status updated successfully.');

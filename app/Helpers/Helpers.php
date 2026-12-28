@@ -107,8 +107,12 @@ if (!function_exists('getComplaintStatus')) {
         $statusText = 'Pending';
         if ($status == 1) {
             $statusText = 'Resolved';
-        }elseif ($status == 2) {
+        } elseif ($status == 2) {
             $statusText = 'Rejected';
+        } elseif ($status == 3) {
+            $statusText = 'Reopened';
+        } elseif ($status == 5) {
+            $statusText = 'Under Verification';
         }
         return $statusText;
     }
@@ -120,22 +124,31 @@ if (!function_exists('getComplaintStatusBadge')) {
     function getComplaintStatusBadge($complaint)
     {
         $badge = '<span style="overflow: visible; position: relative; width: 130px;">';
-        $status = $complaint->complaint_status;
+        $status = (int) $complaint->complaint_status;
         $department = $complaint->department_id;
-        $assignedAt = Carbon::parse($complaint->assigned_at);
+        $assignedAt = $complaint->assigned_at ? Carbon::parse($complaint->assigned_at) : null;
+        $isReturned = ($complaint->verification_status ?? null) === 'returned';
 
-        if ($status == 0 && $department > 0) {
-            if ($assignedAt->lt(now()->subDays(5))) {
+        if ($status === 5) {
+            $badge .= '<span class="badge bg-primary">Awaiting Verification</span>';
+        } elseif ($status === 0 && $department > 0) {
+            if ($assignedAt && $assignedAt->lt(now()->subDays(5))) {
                 $badge .= '<a href="#" class="badge bg-danger">Overdue</a>';
             } else {
                 $badge .= '<a href="#" class="badge bg-info">Assigned</a>';
             }
-        } elseif ($status == 1) {
+            if ($isReturned) {
+                $badge .= ' <span class="badge bg-warning text-dark">Returned</span>';
+            }
+        } elseif ($status === 1) {
             $badge .= '<a href="#" class="badge bg-success">Resolved</a>';
-        } elseif ($status == 2) {
+        } elseif ($status === 2) {
             $badge .= '<a href="#" class="badge bg-danger">Rejected</a>';
-        } elseif ($status == 3) { // assuming 3 = reopened
+        } elseif ($status === 3) { // 3 = reopened
             $badge .= '<span class="badge bg-warning">Reopened</span>';
+            if ($isReturned) {
+                $badge .= ' <span class="badge bg-danger">Returned</span>';
+            }
         } else {
             $badge .= '<a href="#" class="badge bg-info">Pending</a>';
         }
@@ -1006,8 +1019,8 @@ if (!function_exists('generatePassword')) {
 }
 
 if (!function_exists('complaintLog')) {
-    function complaintLog($complaint, $type) {
-        DB::table('complaint_logs')->insert([
+    function complaintLog($complaint, $type, $submissionId = null) {
+        $payload = [
             'complaint_id' => $complaint->id,
             'complaint_no' => $complaint->complaint_no,
             'type' => $type,
@@ -1015,7 +1028,13 @@ if (!function_exists('complaintLog')) {
             'department_id' => $complaint->department_id,
             'created_at' => now(),
             'updated_at' => now(),
-        ]);
+        ];
+
+        if ($submissionId !== null) {
+            $payload['submission_id'] = $submissionId;
+        }
+
+        DB::table('complaint_logs')->insert($payload);
     }
 }
 

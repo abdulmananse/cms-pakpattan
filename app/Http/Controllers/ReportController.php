@@ -20,7 +20,8 @@ class ReportController extends Controller
             COALESCE(SUM(CASE WHEN complaint_status = 0 THEN 1 ELSE 0 END), 0) as pending,
             COALESCE(SUM(CASE WHEN complaint_status = 1 THEN 1 ELSE 0 END), 0) as resolved,
             COALESCE(SUM(CASE WHEN complaint_status = 2 THEN 1 ELSE 0 END), 0) as rejected,
-            COALESCE(SUM(CASE WHEN complaint_status = 3 THEN 1 ELSE 0 END), 0) as reopen
+            COALESCE(SUM(CASE WHEN complaint_status = 3 THEN 1 ELSE 0 END), 0) as reopen,
+            COALESCE(SUM(CASE WHEN complaint_status = 5 THEN 1 ELSE 0 END), 0) as awaiting_verification
         ")
         ->roleFilter($user)
         ->filter($request)
@@ -71,10 +72,12 @@ class ReportController extends Controller
     
     public function summary(Request $request)
     {
+        $user = Auth::user();
         $departments = getActiveDepartments();
         $sources = getActiveSources();
 
         $complaints = Complaint::selectRaw('department_id, source_id, COUNT(*) as total')
+            ->roleFilter($user)
             ->whereNotNull('department_id')
             ->whereNotNull('source_id')
             ->filter($request)
@@ -91,14 +94,21 @@ class ReportController extends Controller
 
     public function pendingComplaints(Request $request)
     {
+        $user = Auth::user();
         $departments = getActiveDepartments();
         $sources = getActiveSources();
 
         $complaints = Complaint::selectRaw('source_id, department_id, COUNT(*) as total')
+            ->roleFilter($user)
             ->where('complaint_status', 0)
             ->whereNotNull('department_id')
             ->groupBy('source_id', 'department_id')
             ->get();
+
+        if ($user && !$user->hasUnrestrictedCmsComplaintAccess()) {
+            $allowedSourceIds = $complaints->pluck('source_id')->unique()->all();
+            $sources = $sources->only($allowedSourceIds);
+        }
 
         $departmentIds = $complaints->pluck('department_id');
         $data = $complaints->groupBy('source_id');
@@ -108,14 +118,21 @@ class ReportController extends Controller
     
     public function resolvedComplaints(Request $request)
     {
+        $user = Auth::user();
         $departments = getActiveDepartments();
         $sources = getActiveSources();
 
         $complaints = Complaint::selectRaw('source_id, department_id, COUNT(*) as total')
+            ->roleFilter($user)
             ->where('complaint_status', 1)
             ->whereNotNull('department_id')
             ->groupBy('source_id', 'department_id')
             ->get();
+
+        if ($user && !$user->hasUnrestrictedCmsComplaintAccess()) {
+            $allowedSourceIds = $complaints->pluck('source_id')->unique()->all();
+            $sources = $sources->only($allowedSourceIds);
+        }
 
         $departmentIds = $complaints->pluck('department_id');
         $data = $complaints->groupBy('source_id');
@@ -322,9 +339,28 @@ class ReportController extends Controller
                         return 'Rejected';
                     } elseif ($status == 3) {
                         return 'Reopened';
+                    } elseif ($status == 5) {
+                        return 'Awaiting Supervisor Verification';
                     }
                     return 'Pending';
                 },
+            ],
+            'verification_status' => [
+                'label' => 'Verification Status',
+                'callback' => fn($c) => $c->verification_status ? ucfirst($c->verification_status) : '',
+            ],
+            'verified_by' => [
+                'label' => 'Verified By',
+                'relation' => 'verifiedUser',
+                'callback' => fn($c) => $c->verifiedUser?->name ?? '',
+            ],
+            'verified_at' => [
+                'label' => 'Verified Time',
+                'callback' => fn($c) => $c->verified_at ? \Carbon\Carbon::parse($c->verified_at)->format('Y-m-d H:i:s') : '',
+            ],
+            'verified_via_override' => [
+                'label' => 'Super Admin Override',
+                'callback' => fn($c) => $c->verified_at ? ($c->verified_via_override ? 'Yes' : 'No') : '',
             ],
         ];
     }

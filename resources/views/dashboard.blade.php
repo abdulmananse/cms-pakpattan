@@ -65,6 +65,21 @@
                         </a>
                     </div>
                 </div>
+                @if(!empty($showVerificationCard))
+                <div class="col-md-12 mb-3">
+                    <div class="card border-primary shadow-sm mb-0">
+                        <a class="card-body d-flex justify-content-between align-items-center text-decoration-none py-3" href="{{ route('complaints.index', ['status' => 5, 'date' => 'all']) }}">
+                            <div>
+                                <h5 class="mb-0 text-primary fw-bold">
+                                    <i class="feather icon-shield me-2"></i>Awaiting Supervisor Verification
+                                </h5>
+                                <small class="text-muted">Department resolution replies currently queued for supervisor review</small>
+                            </div>
+                            <span class="badge bg-primary fs-5 px-3 py-2">{{ number_format((int) ($summary->awaiting_verification ?? 0)) }}</span>
+                        </a>
+                    </div>
+                </div>
+                @endif
             </div>
 
             <div class="row">
@@ -226,7 +241,11 @@
                         name: 'Resolved',
                         y: {{ (int) $summary->resolved }},
                         color: '#2ed8b6'
-                    }]
+                    }@if((int) ($summary->awaiting_verification ?? 0) > 0), {
+                        name: 'Awaiting Verification',
+                        y: {{ (int) $summary->awaiting_verification }},
+                        color: '#4680ff'
+                    }@endif]
             }]
         });
         

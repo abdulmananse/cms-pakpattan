@@ -44,7 +44,26 @@
     <script src="{{ asset('js/jquery.validate.min.js') }}"></script>
     <script type="text/javascript">
         $('document').ready(function () {
-            $('#formValidation').validate();
+            $('#formValidation').validate({
+                ignore: ':hidden:not(.select2-supervisor)'
+            });
+
+            if ($.fn.select2 && $('.select2-supervisor').length) {
+                $('.select2-supervisor').select2({
+                    placeholder: '-- Select Primary Supervisor --',
+                    allowClear: true,
+                    width: '100%'
+                });
+            }
+
+            function syncSupervisorRequirement() {
+                var enabled = $('#requires_verification').is(':checked');
+                $('#primary_supervisor_id').prop('required', enabled);
+                $('#supervisor_required_star').toggleClass('d-none', !enabled);
+            }
+
+            $('#requires_verification').on('change', syncSupervisorRequirement);
+            syncSupervisorRequirement();
         });
     </script>
     @endpush
