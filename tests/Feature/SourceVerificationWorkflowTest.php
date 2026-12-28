@@ -49,6 +49,7 @@ class SourceVerificationWorkflowTest extends TestCase
         parent::setUp();
 
         Storage::fake('public');
+        Storage::fake('local');
 
         $this->superAdminRole = Role::firstOrCreate(['name' => 'Super Admin', 'guard_name' => 'web']);
         $this->adminRole = Role::firstOrCreate(['name' => 'Admin', 'guard_name' => 'web']);
@@ -318,10 +319,11 @@ class SourceVerificationWorkflowTest extends TestCase
         $this->assertNotNull($complaint->resolved_at);
         $this->assertFalse((bool) $complaint->verified_via_override);
         $this->assertEquals('Cycle 3 final reply with site photo and signed certificate.', $complaint->remarks);
-        $this->assertNotNull($complaint->resolved_attachment);
-        $this->assertNotNull($complaint->resolved_attachment_2);
+        // Verification attachments remain exclusively on the private (local) disk, never synced to public storage
+        $this->assertNull($complaint->resolved_attachment);
+        $this->assertNull($complaint->resolved_attachment_2);
 
-        // Verify ALL 3 submission cycles and ALL 5 evidence files are permanently preserved
+        // Verify ALL 3 submission cycles and ALL 5 evidence files are permanently preserved on PRIVATE disk only
         $submissions = $complaint->resolutionSubmissions()->with('attachments')->get();
         $this->assertCount(3, $submissions);
         $this->assertEquals('returned', $submissions[0]->review_status);
@@ -331,8 +333,10 @@ class SourceVerificationWorkflowTest extends TestCase
         $allAttachments = ComplaintResolutionAttachment::where('complaint_id', $complaint->id)->get();
         $this->assertCount(5, $allAttachments);
         foreach ($allAttachments as $att) {
-            Storage::disk('public')->assertExists('complaints/' . $att->file_path);
-            $this->assertLessThanOrEqual(30, strlen($att->file_path));
+            $this->assertStringStartsWith('verification-attachments/' . $complaint->id . '/', $att->file_path);
+            Storage::disk('local')->assertExists($att->file_path);
+            Storage::disk('public')->assertMissing($att->file_path);
+            Storage::disk('public')->assertMissing('complaints/' . basename($att->file_path));
         }
 
         $logTypes = ComplaintLog::where('complaint_id', $complaint->id)->pluck('type')->all();
@@ -395,7 +399,11 @@ class SourceVerificationWorkflowTest extends TestCase
         $this->assertEquals('Original initial resolution remarks.', $complaint->remarks);
         $this->assertEquals('orig_r.jpg', $complaint->resolved_attachment);
         $this->assertEquals('Reopened attempt 2 complete repair.', $complaint->reopen_resolved_remarks);
-        $this->assertNotNull($complaint->reopen_resolved_attachment);
+        $this->assertNull($complaint->reopen_resolved_attachment);
+        $approvedAtt = $complaint->latestApprovedSubmission()->attachments->first();
+        $this->assertNotNull($approvedAtt);
+        Storage::disk('local')->assertExists($approvedAtt->file_path);
+        Storage::disk('public')->assertMissing('complaints/' . basename($approvedAtt->file_path));
     }
 
     public function test_super_admin_emergency_override_requires_remarks_and_is_explicitly_audited(): void
@@ -669,21 +677,152 @@ class SourceVerificationWorkflowTest extends TestCase
         ])->assertRedirect(route('complaint.show', $complaint->uuid));
         $this->assertNull($complaint->fresh()->feedback_type);
 
-        // Once Supervisor A approves, citizen sees resolved status and final evidence
+        // Once Supervisor A approves:
+        // - Unauthenticated guest status check sees "successfully resolved" but NO private evidence URL
+        // - Authenticated citizen sees resolved status AND authenticated private evidence route
         $this->actingAs($this->supervisorA)->post(route('complaints.verification.approve', $complaint->uuid), [
             'supervisor_remarks' => 'Approved.',
         ]);
 
-        $statusAfter = $this->post(route('complaint-status.check'), [
+        auth()->logout();
+        $guestStatusAfter = $this->post(route('complaint-status.check'), [
             'complaint_no' => $complaint->complaint_no,
         ]);
-        $statusAfter->assertOk();
-        $this->assertStringContainsString('successfully resolved', strtolower($statusAfter->json('message')));
-        $this->assertNotNull($statusAfter->json('after_link'));
+        $guestStatusAfter->assertOk();
+        $this->assertStringContainsString('successfully resolved', strtolower($guestStatusAfter->json('message')));
+        $this->assertNull($guestStatusAfter->json('after_link'));
+
+        $citizenStatusAfter = $this->actingAs($this->citizen)->post(route('complaint-status.check'), [
+            'complaint_no' => $complaint->complaint_no,
+        ]);
+        $citizenStatusAfter->assertOk();
+        $this->assertStringContainsString('successfully resolved', strtolower($citizenStatusAfter->json('message')));
+        $this->assertStringContainsString('/verification-attachments/', (string) $citizenStatusAfter->json('after_link'));
 
         $this->actingAs($this->citizen)->get(route('complaint.show', $complaint->uuid))
             ->assertOk()
-            ->assertSee($secretDeptRemark);
+            ->assertSee($secretDeptRemark)
+            ->assertSee('/verification-attachments/');
+    }
+
+    public function test_private_verification_attachment_download_authorization_and_security_controls(): void
+    {
+        $complaintA = $this->createComplaint($this->sourceVerified, $this->deptA);
+        $complaintB = $this->createComplaint($this->sourceOtherVerified, $this->deptB);
+        $otherCitizen = $this->createUser('Other Citizen', '3520299999999', $this->complainantRole);
+
+        // Cycle 1: Submitted (Pending) -> later Returned
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaintA->uuid), [
+            'remarks' => 'Cycle 1 unapproved submission.',
+            'attachment' => UploadedFile::fake()->image('cycle1_pending.jpg'),
+            'attachment_2' => UploadedFile::fake()->create('cycle1_doc.pdf', 100, 'application/pdf'),
+        ]);
+
+        $cycle1Submission = $complaintA->resolutionSubmissions()->with('attachments')->where('submission_no', 1)->first();
+        $cycle1Img = $cycle1Submission->attachments->firstWhere('slot', 1);
+        $cycle1Pdf = $cycle1Submission->attachments->firstWhere('slot', 2);
+
+        // Stored strictly on private (local) disk, NEVER on public disk
+        Storage::disk('local')->assertExists($cycle1Img->file_path);
+        Storage::disk('local')->assertExists($cycle1Pdf->file_path);
+        Storage::disk('public')->assertMissing($cycle1Img->file_path);
+        Storage::disk('public')->assertMissing('complaints/' . basename($cycle1Img->file_path));
+
+        // 1. Unauthenticated guest cannot download -> redirected to login
+        auth()->logout();
+        $this->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertRedirect(route('login'));
+
+        // 2. Citizen CANNOT download pending submission attachment (403)
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertForbidden();
+
+        // 3. Cross-source Supervisor B CANNOT download Source A attachment (403)
+        $this->actingAs($this->supervisorB)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertForbidden();
+
+        // 4. Unrelated Department B officer CANNOT download Dept A attachment (403)
+        $this->actingAs($this->deptBUser)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertForbidden();
+
+        // 5. Authorized Supervisor A, Dept A officer, and Super Admin CAN download pending attachment (200)
+        $supResp = $this->actingAs($this->supervisorA)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id, 'inline' => 1]));
+        $supResp->assertOk();
+        $supResp->assertHeader('X-Content-Type-Options', 'nosniff');
+        $this->assertStringContainsString('inline', (string) $supResp->headers->get('Content-Disposition'));
+        $this->assertStringContainsString('no-store', (string) $supResp->headers->get('Cache-Control'));
+
+        // PDF MUST force attachment disposition even when ?inline=1 is requested (XSS/script protection)
+        $pdfResp = $this->actingAs($this->supervisorA)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Pdf->id, 'inline' => 1]));
+        $pdfResp->assertOk();
+        $this->assertStringContainsString('attachment', (string) $pdfResp->headers->get('Content-Disposition'));
+
+        $this->actingAs($this->deptAUser)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertOk();
+
+        $this->actingAs($this->superAdmin)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertOk();
+
+        // Supervisor A returns Cycle 1 -> Dept A submits Cycle 2 -> Supervisor A approves Cycle 2
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.return', $complaintA->uuid), [
+            'supervisor_remarks' => 'Need clearer photo.',
+        ]);
+
+        // Citizen still CANNOT download returned Cycle 1 attachment
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertForbidden();
+
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaintA->uuid), [
+            'remarks' => 'Cycle 2 approved submission.',
+            'attachment' => UploadedFile::fake()->image('cycle2_approved.jpg'),
+        ]);
+
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.approve', $complaintA->uuid), [
+            'supervisor_remarks' => 'Approved Cycle 2.',
+        ]);
+
+        $cycle2Submission = $complaintA->resolutionSubmissions()->with('attachments')->where('submission_no', 2)->first();
+        $cycle2Img = $cycle2Submission->attachments->first();
+
+        // 6. After final approval: Citizen CAN download APPROVED Cycle 2 attachment, but STILL CANNOT download RETURNED Cycle 1 attachment!
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle2Img->id]))
+            ->assertOk();
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertForbidden();
+
+        // 7. Another citizen CANNOT download Citizen One's approved attachment (403)
+        $this->actingAs($otherCitizen)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle2Img->id]))
+            ->assertForbidden();
+
+        // 8. Authorized staff (Supervisor A, Dept A, Super Admin) retain access to BOTH historical returned Cycle 1 AND approved Cycle 2
+        $this->actingAs($this->supervisorA)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertOk();
+        $this->actingAs($this->deptAUser)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle1Img->id]))
+            ->assertOk();
+
+        // 9. IDOR protection: requesting Complaint A's attachment via Complaint B's UUID returns 404
+        $this->actingAs($this->superAdmin)
+            ->get(route('complaints.verification.attachments.show', [$complaintB->uuid, $cycle2Img->id]))
+            ->assertNotFound();
+
+        // 10. Path traversal protection: tampered path containing '..' returns 404
+        $cycle2Img->update(['file_path' => 'verification-attachments/../.env']);
+        $this->actingAs($this->superAdmin)
+            ->get(route('complaints.verification.attachments.show', [$complaintA->uuid, $cycle2Img->id]))
+            ->assertNotFound();
     }
 
     public function test_supervisor_cannot_access_other_source_via_reports_exports_dashboard_actions_or_front_show(): void
@@ -762,5 +901,475 @@ class SourceVerificationWorkflowTest extends TestCase
             ->assertOk()
             ->assertSee($this->sourceOtherVerified->name)
             ->assertDontSee($this->sourceVerified->name);
+    }
+
+    public function test_failed_database_insert_during_verification_submission_cleans_up_private_files(): void
+    {
+        $complaint = $this->createComplaint($this->sourceVerified, $this->deptA);
+
+        $insertAttempt = 0;
+        ComplaintResolutionAttachment::creating(function () use (&$insertAttempt) {
+            $insertAttempt++;
+            // Allow first attachment row insert, then fail on the second attachment row insert
+            // after both files have already been stored on the private disk.
+            if ($insertAttempt === 2) {
+                throw new \RuntimeException('Simulated attachment DB insert failure');
+            }
+        });
+
+        try {
+            $response = $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaint->uuid), [
+                'remarks' => 'Submission whose second attachment DB insert will fail.',
+                'attachment' => UploadedFile::fake()->image('evidence_one.jpg'),
+                'attachment_2' => UploadedFile::fake()->create('evidence_two.pdf', 100, 'application/pdf'),
+            ]);
+
+            $response->assertStatus(500);
+        } finally {
+            ComplaintResolutionAttachment::flushEventListeners();
+        }
+
+        // Zero orphaned files remain on the private disk (both first and second stored files deleted)
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->assertSame([], Storage::disk('public')->allFiles());
+
+        // Transaction rolled back completely
+        $this->assertSame(0, ComplaintResolutionSubmission::where('complaint_id', $complaint->id)->count());
+        $this->assertSame(0, ComplaintResolutionAttachment::where('complaint_id', $complaint->id)->count());
+        $this->assertEquals(Complaint::STATUS_PENDING, (int) $complaint->fresh()->complaint_status);
+    }
+
+    public function test_historical_approved_evidence_remains_accessible_to_citizen_across_reopen_and_resubmission(): void
+    {
+        $complaint = $this->createComplaint($this->sourceVerified, $this->deptA);
+
+        // Cycle 1: Submit and Approve
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaint->uuid), [
+            'remarks' => 'Cycle 1 approved resolution.',
+            'attachment' => UploadedFile::fake()->image('cycle1_approved.jpg'),
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.approve', $complaint->uuid), [
+            'supervisor_remarks' => 'Cycle 1 looks good.',
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $cycle1Att = ComplaintResolutionSubmission::where('complaint_id', $complaint->id)
+            ->where('submission_no', 1)
+            ->firstOrFail()
+            ->attachments()
+            ->firstOrFail();
+
+        // Cycle 1 approved: citizen can access Cycle 1 evidence and see it on citizen detail page
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle1Att->id]))
+            ->assertOk();
+        $this->actingAs($this->citizen)
+            ->get(route('complaint.show', $complaint->uuid))
+            ->assertOk()
+            ->assertSee($cycle1Att->downloadUrl($complaint), false);
+
+        // Reopen complaint -> Cycle 2 submitted (Pending)
+        $this->actingAs($this->regularAdmin)->post(route('complaints.reopened', $complaint->uuid), [
+            'reopen_remarks' => 'Issue recurred, please re-check.',
+        ])->assertRedirect(route('complaints.index'));
+
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaint->uuid), [
+            'remarks' => 'Cycle 2 pending revision.',
+            'attachment' => UploadedFile::fake()->image('cycle2_pending.jpg'),
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $cycle2Att = ComplaintResolutionSubmission::where('complaint_id', $complaint->id)
+            ->where('submission_no', 2)
+            ->firstOrFail()
+            ->attachments()
+            ->firstOrFail();
+
+        // While Cycle 2 is pending: Cycle 1 remains accessible (200) & visible; Cycle 2 is denied (403) & hidden
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle1Att->id]))
+            ->assertOk();
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle2Att->id]))
+            ->assertForbidden();
+        $this->actingAs($this->citizen)
+            ->get(route('complaint.show', $complaint->uuid))
+            ->assertOk()
+            ->assertSee($cycle1Att->downloadUrl($complaint), false)
+            ->assertDontSee($cycle2Att->downloadUrl($complaint), false);
+
+        // Supervisor returns Cycle 2 -> Cycle 1 STILL accessible, returned Cycle 2 STILL permanently denied
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.return', $complaint->uuid), [
+            'supervisor_remarks' => 'Attach clearer Cycle 2 proof.',
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle1Att->id]))
+            ->assertOk();
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle2Att->id]))
+            ->assertForbidden();
+
+        // Cycle 3 submitted and approved -> BOTH Cycle 1 and Cycle 3 accessible & shown; returned Cycle 2 remains denied
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaint->uuid), [
+            'remarks' => 'Cycle 3 final approved resolution.',
+            'attachment' => UploadedFile::fake()->image('cycle3_approved.jpg'),
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.approve', $complaint->uuid), [
+            'supervisor_remarks' => 'Cycle 3 verified and approved.',
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $cycle3Att = ComplaintResolutionSubmission::where('complaint_id', $complaint->id)
+            ->where('submission_no', 3)
+            ->firstOrFail()
+            ->attachments()
+            ->firstOrFail();
+
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle1Att->id]))
+            ->assertOk();
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle3Att->id]))
+            ->assertOk();
+        $this->actingAs($this->citizen)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $cycle2Att->id]))
+            ->assertForbidden();
+
+        $this->actingAs($this->citizen)
+            ->get(route('complaint.show', $complaint->uuid))
+            ->assertOk()
+            ->assertSee($cycle1Att->downloadUrl($complaint), false)
+            ->assertSee($cycle3Att->downloadUrl($complaint), false)
+            ->assertDontSee($cycle2Att->downloadUrl($complaint), false);
+    }
+
+    public function test_multi_role_complainant_and_department_or_supervisor_access_and_ordinary_complainant_isolation(): void
+    {
+        // Multi-role user: Complainant + Department (Dept A)
+        $multiDeptUser = $this->createUser('Dual Dept Complainant', 'dual_dept_user', $this->departmentRole);
+        $multiDeptUser->assignRole($this->complainantRole);
+        $multiDeptUser->departments()->sync([$this->deptA->id]);
+
+        // Multi-role user: Complainant + Complaint_Sources (assigned as primary supervisor of sourceVerified)
+        $multiSupUser = $this->createUser('Dual Supervisor Complainant', 'dual_sup_user', $this->sourceRole);
+        $multiSupUser->assignRole($this->complainantRole);
+        $multiSupUser->update(['source_id' => $this->sourceVerified->id]);
+        $this->sourceVerified->update(['primary_supervisor_id' => $multiSupUser->id]);
+
+        $otherCitizen = $this->createUser('Ordinary Citizen Two', '3520288888888', $this->complainantRole);
+
+        // Complaint 1: Created by Citizen One, assigned to Dept A, on sourceVerified
+        $complaintDeptA = $this->createComplaint($this->sourceVerified, $this->deptA, [
+            'created_by' => $this->citizen->id,
+        ]);
+        // Complaint 2: Created by multiDeptUser themselves, assigned to Dept B (NOT their department!), on sourceOtherVerified
+        $ownComplaintInDeptB = $this->createComplaint($this->sourceOtherVerified, $this->deptB, [
+            'created_by' => $multiDeptUser->id,
+        ]);
+        // Complaint 3: Created by Citizen One, assigned to Dept B, on sourceOtherVerified
+        $complaintDeptBOtherSource = $this->createComplaint($this->sourceOtherVerified, $this->deptB, [
+            'created_by' => $this->citizen->id,
+        ]);
+
+        // Submit pending verification on Complaint 1 (by deptAUser) and Complaint 2 (by deptBUser)
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaintDeptA->uuid), [
+            'remarks' => 'Pending Dept A submission.',
+            'attachment' => UploadedFile::fake()->image('dept_a_pending.jpg'),
+        ])->assertRedirect(route('complaints.show', $complaintDeptA->uuid));
+
+        $deptAPendingAtt = ComplaintResolutionSubmission::where('complaint_id', $complaintDeptA->id)
+            ->firstOrFail()->attachments()->firstOrFail();
+
+        $this->actingAs($this->deptBUser)->post(route('complaints.resolved', $ownComplaintInDeptB->uuid), [
+            'remarks' => 'Pending Dept B submission on multiDeptUser own complaint.',
+            'attachment' => UploadedFile::fake()->image('dept_b_pending.jpg'),
+        ])->assertRedirect(route('complaints.show', $ownComplaintInDeptB->uuid));
+
+        $deptBPendingAtt = ComplaintResolutionSubmission::where('complaint_id', $ownComplaintInDeptB->id)
+            ->firstOrFail()->attachments()->firstOrFail();
+
+        // 1. Multi-role Complainant + Dept A user CAN view and download Dept A complaint created by someone else
+        $this->actingAs($multiDeptUser)
+            ->get(route('complaints.show', $complaintDeptA->uuid))
+            ->assertOk();
+        $this->actingAs($multiDeptUser)
+            ->get(route('complaints.verification.attachments.show', [$complaintDeptA->uuid, $deptAPendingAtt->id]))
+            ->assertOk();
+
+        // 2. Multi-role Complainant + Dept A user CANNOT view unrelated Dept B complaint created by another citizen
+        $this->actingAs($multiDeptUser)
+            ->get(route('complaints.show', $complaintDeptBOtherSource->uuid))
+            ->assertForbidden();
+
+        // 3. Multi-role Complainant + Dept A user CAN view their OWN complaint assigned to Dept B,
+        //    but CANNOT download its unapproved pending attachment (since they lack internal access to Dept B)
+        $this->actingAs($multiDeptUser)
+            ->get(route('complaint.show', $ownComplaintInDeptB->uuid))
+            ->assertOk();
+        $this->actingAs($multiDeptUser)
+            ->get(route('complaints.verification.attachments.show', [$ownComplaintInDeptB->uuid, $deptBPendingAtt->id]))
+            ->assertForbidden();
+
+        // Once Supervisor B approves ownComplaintInDeptB, multiDeptUser CAN download its approved attachment as complainant
+        $this->actingAs($this->supervisorB)->post(route('complaints.verification.approve', $ownComplaintInDeptB->uuid), [
+            'supervisor_remarks' => 'Approved.',
+        ])->assertRedirect(route('complaints.show', $ownComplaintInDeptB->uuid));
+
+        $this->actingAs($multiDeptUser)
+            ->get(route('complaints.verification.attachments.show', [$ownComplaintInDeptB->uuid, $deptBPendingAtt->id]))
+            ->assertOk();
+
+        // 4. Multi-role Complainant + Source Supervisor CAN view & download pending attachment on their supervised source
+        $this->actingAs($multiSupUser)
+            ->get(route('complaints.show', $complaintDeptA->uuid))
+            ->assertOk();
+        $this->actingAs($multiSupUser)
+            ->get(route('complaints.verification.attachments.show', [$complaintDeptA->uuid, $deptAPendingAtt->id]))
+            ->assertOk();
+
+        //    ...and still CANNOT view another source's complaint
+        $this->actingAs($multiSupUser)
+            ->get(route('complaints.show', $complaintDeptBOtherSource->uuid))
+            ->assertForbidden();
+
+        // 5. Ordinary Complainant still CANNOT view another citizen's complaint or download its attachments
+        $this->actingAs($otherCitizen)
+            ->get(route('complaint.show', $complaintDeptA->uuid))
+            ->assertForbidden();
+        $this->actingAs($otherCitizen)
+            ->get(route('complaints.verification.attachments.show', [$complaintDeptA->uuid, $deptAPendingAtt->id]))
+            ->assertForbidden();
+    }
+
+    public function test_unicode_urdu_filename_download_safe_image_rendering_and_check_status_precedence(): void
+    {
+        // Start with a complaint that already has an older legacy resolved_attachment, then gets reopened
+        $complaint = $this->createComplaint($this->sourceVerified, $this->deptA, [
+            'complaint_status' => Complaint::STATUS_REOPENED,
+            'resolved_attachment' => 'legacy_before_reopen.jpg',
+        ]);
+
+        // Submit an Urdu-named PDF and an Urdu-named JPEG image
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaint->uuid), [
+            'remarks' => 'Urdu evidence submission.',
+            'attachment' => UploadedFile::fake()->create('رپورٹ ثبوت.pdf', 120, 'application/pdf'),
+            'attachment_2' => UploadedFile::fake()->image('تصویر ثبوت.jpg'),
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $submission = ComplaintResolutionSubmission::where('complaint_id', $complaint->id)
+            ->with('attachments')
+            ->firstOrFail();
+        $urduPdf = $submission->attachments->firstWhere('slot', 1);
+        $urduImg = $submission->attachments->firstWhere('slot', 2);
+
+        // 1. Staff view (complaints.show + verification-review-card): renders <img> ONLY for safe image, NOT for PDF
+        $staffHtml = $this->actingAs($this->supervisorA)
+            ->get(route('complaints.show', $complaint->uuid))
+            ->assertOk()
+            ->getContent();
+
+        $this->assertStringContainsString('<img src="' . $urduImg->downloadUrl($complaint, true) . '"', $staffHtml);
+        $this->assertStringNotContainsString('<img src="' . $urduPdf->downloadUrl($complaint, true) . '"', $staffHtml);
+
+        // 2. Download Urdu PDF with ?inline=1 -> MUST force attachment disposition with RFC 5987 filename* and ASCII fallback
+        $pdfResp = $this->actingAs($this->supervisorA)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $urduPdf->id, 'inline' => 1]));
+        $pdfResp->assertOk();
+        $pdfDisposition = (string) $pdfResp->headers->get('Content-Disposition');
+        $this->assertStringStartsWith('attachment;', $pdfDisposition);
+        $this->assertStringContainsString("filename*=utf-8''", strtolower($pdfDisposition));
+        $this->assertStringContainsString('.pdf', $pdfDisposition);
+
+        // 3. Download Urdu JPEG with ?inline=1 -> inline disposition with RFC 5987 filename*
+        $imgResp = $this->actingAs($this->supervisorA)
+            ->get(route('complaints.verification.attachments.show', [$complaint->uuid, $urduImg->id, 'inline' => 1]));
+        $imgResp->assertOk();
+        $imgDisposition = (string) $imgResp->headers->get('Content-Disposition');
+        $this->assertStringStartsWith('inline;', $imgDisposition);
+        $this->assertStringContainsString("filename*=utf-8''", strtolower($imgDisposition));
+
+        // 4. Approve the submission
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.approve', $complaint->uuid), [
+            'supervisor_remarks' => 'Verified Urdu evidence.',
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        // 5. Citizen view (front-complaints.show): renders <img> ONLY for safe image, NOT for PDF
+        $citizenHtml = $this->actingAs($this->citizen)
+            ->get(route('complaint.show', $complaint->uuid))
+            ->assertOk()
+            ->getContent();
+
+        $this->assertStringContainsString('<img src="' . $urduImg->downloadUrl($complaint, true) . '"', $citizenHtml);
+        $this->assertStringNotContainsString('<img src="' . $urduPdf->downloadUrl($complaint, true) . '"', $citizenHtml);
+
+        // 6. checkStatus() precedence: prefers approved verification submission over older legacy resolved_attachment
+        $citizenStatus = $this->actingAs($this->citizen)->post(route('complaint-status.check'), [
+            'complaint_no' => $complaint->complaint_no,
+        ]);
+        $citizenStatus->assertOk();
+        $this->assertStringContainsString('/verification-attachments/', (string) $citizenStatus->json('after_link'));
+        $this->assertStringNotContainsString('legacy_before_reopen.jpg', (string) $citizenStatus->json('after_link'));
+
+        // Unauthenticated guest must NOT fall back to older legacy attachment when resolved via verification workflow
+        auth()->logout();
+        $guestStatus = $this->post(route('complaint-status.check'), [
+            'complaint_no' => $complaint->complaint_no,
+        ]);
+        $guestStatus->assertOk();
+        $this->assertNull($guestStatus->json('after_link'));
+        $this->assertNull($guestStatus->json('after_image'));
+
+        // Even if an approved verification submission has zero attachments, checkStatus() must NOT fall back
+        // to an older legacy resolved_attachment
+        $submission->attachments()->delete();
+        $citizenAfterNoAtt = $this->actingAs($this->citizen)->post(route('complaint-status.check'), [
+            'complaint_no' => $complaint->complaint_no,
+        ]);
+        $citizenAfterNoAtt->assertOk();
+        $this->assertNull($citizenAfterNoAtt->json('after_link'));
+        $this->assertNull($citizenAfterNoAtt->json('after_image'));
+    }
+
+    public function test_complaint_ownership_cannot_bypass_internal_staff_access_or_transfer_restrictions(): void
+    {
+        // Multi-role user 1: Complainant + Department (Dept A)
+        $complainantDeptA = $this->createUser('Complainant Dept A', 'comp_dept_a', $this->departmentRole);
+        $complainantDeptA->assignRole($this->complainantRole);
+        $complainantDeptA->departments()->sync([$this->deptA->id]);
+
+        // Multi-role user 2: Complainant + Complaint_Sources (assigned to sourceVerified)
+        $complainantSourceA = $this->createUser('Complainant Source A', 'comp_source_a', $this->sourceRole);
+        $complainantSourceA->assignRole($this->complainantRole);
+        $complainantSourceA->update(['source_id' => $this->sourceVerified->id]);
+        $this->sourceVerified->update(['primary_supervisor_id' => $complainantSourceA->id]);
+
+        // Multi-role user 3: Department (Dept A) + Complaint_Sources (sourceVerified)
+        $deptAAndSourceA = $this->createUser('Dept A And Source A', 'dept_a_src_a', $this->departmentRole);
+        $deptAAndSourceA->assignRole($this->sourceRole);
+        $deptAAndSourceA->departments()->sync([$this->deptA->id]);
+        $deptAAndSourceA->update(['source_id' => $this->sourceVerified->id]);
+
+        // Complaint 1: Lodged by complainantDeptA, but assigned to Dept B (NOT their department) on sourceOtherVerified
+        $ownComplaintInDeptB = $this->createComplaint($this->sourceOtherVerified, $this->deptB, [
+            'created_by' => $complainantDeptA->id,
+            'complaint_status' => Complaint::STATUS_PENDING,
+        ]);
+
+        // Complaint 2: Lodged by complainantSourceA, on sourceOtherVerified (NOT their source), assigned to Dept B
+        $ownComplaintInOtherSource = $this->createComplaint($this->sourceOtherVerified, $this->deptB, [
+            'created_by' => $complainantSourceA->id,
+            'complaint_status' => Complaint::STATUS_PENDING,
+        ]);
+
+        // Complaint 3: On sourceVerified, assigned to Dept B (for testing Dept A + Source A transfer guard)
+        $sourceAComplaintInDeptB = $this->createComplaint($this->sourceVerified, $this->deptB, [
+            'created_by' => $this->citizen->id,
+            'complaint_status' => Complaint::STATUS_PENDING,
+        ]);
+
+        // Complaint 4: Assigned to Dept A (legitimate department access & transfer)
+        $deptAComplaint = $this->createComplaint($this->sourceVerified, $this->deptA, [
+            'created_by' => $this->citizen->id,
+            'complaint_status' => Complaint::STATUS_PENDING,
+        ]);
+
+        // 1. Complainant + Dept A CANNOT access internal staff page OR transfer their own complaint assigned to Dept B
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaints.show', $ownComplaintInDeptB->uuid))
+            ->assertForbidden();
+
+        $this->actingAs($complainantDeptA)
+            ->post(route('complaints.transfer', $ownComplaintInDeptB->uuid), [
+                'transfer_department_id' => $this->deptA->id,
+            ])
+            ->assertForbidden();
+        $this->assertEquals($this->deptB->id, (int) $ownComplaintInDeptB->fresh()->department_id);
+
+        // Submit pending Dept B reply with secret internal remark & evidence -> then return it
+        $secretRemark = 'CONFIDENTIAL DEPT B UNAPPROVED REPLY 54321';
+        $this->actingAs($this->deptBUser)->post(route('complaints.resolved', $ownComplaintInDeptB->uuid), [
+            'remarks' => $secretRemark,
+            'attachment' => UploadedFile::fake()->image('dept_b_secret.jpg'),
+        ])->assertRedirect(route('complaints.show', $ownComplaintInDeptB->uuid));
+
+        $pendingAtt = ComplaintResolutionSubmission::where('complaint_id', $ownComplaintInDeptB->id)
+            ->firstOrFail()->attachments()->firstOrFail();
+
+        // Still blocked on internal staff page (cannot leak unapproved remarks), denied pending attachment download,
+        // yet CAN still view their own complaint on citizen-facing page without seeing unapproved remarks/evidence
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaints.show', $ownComplaintInDeptB->uuid))
+            ->assertForbidden();
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaints.verification.attachments.show', [$ownComplaintInDeptB->uuid, $pendingAtt->id]))
+            ->assertForbidden();
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaint.show', $ownComplaintInDeptB->uuid))
+            ->assertOk()
+            ->assertDontSee($secretRemark)
+            ->assertDontSee('dept_b_secret');
+
+        // After supervisor returns submission, returned evidence remains inaccessible on both internal and citizen routes
+        $this->actingAs($this->supervisorB)->post(route('complaints.verification.return', $ownComplaintInDeptB->uuid), [
+            'supervisor_remarks' => 'Internal supervisor return instruction.',
+        ])->assertRedirect(route('complaints.show', $ownComplaintInDeptB->uuid));
+
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaints.show', $ownComplaintInDeptB->uuid))
+            ->assertForbidden();
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaints.verification.attachments.show', [$ownComplaintInDeptB->uuid, $pendingAtt->id]))
+            ->assertForbidden();
+        $this->actingAs($complainantDeptA)
+            ->get(route('complaint.show', $ownComplaintInDeptB->uuid))
+            ->assertOk()
+            ->assertDontSee($secretRemark)
+            ->assertDontSee('Internal supervisor return instruction.');
+
+        // 2. Complainant + Complaint_Sources A CANNOT access internal staff page for their own complaint on another source,
+        //    but CAN view it via citizen-facing page AND can still access their own source's complaints internally
+        $this->actingAs($complainantSourceA)
+            ->get(route('complaints.show', $ownComplaintInOtherSource->uuid))
+            ->assertForbidden();
+        $this->actingAs($complainantSourceA)
+            ->get(route('complaint.show', $ownComplaintInOtherSource->uuid))
+            ->assertOk();
+        $this->actingAs($complainantSourceA)
+            ->get(route('complaints.show', $deptAComplaint->uuid))
+            ->assertOk();
+
+        // 3. Normal Department user who also holds Complaint_Sources for Source A CANNOT transfer a Source A complaint
+        //    that is currently assigned to Dept B (not their own department)
+        $this->actingAs($deptAAndSourceA)
+            ->get(route('complaints.show', $sourceAComplaintInDeptB->uuid))
+            ->assertOk();
+        $this->actingAs($deptAAndSourceA)
+            ->post(route('complaints.transfer', $sourceAComplaintInDeptB->uuid), [
+                'transfer_department_id' => $this->deptA->id,
+            ])
+            ->assertForbidden();
+        $this->assertEquals($this->deptB->id, (int) $sourceAComplaintInDeptB->fresh()->department_id);
+
+        // 4. Existing legitimate Department, source supervisor, and unrestricted Admin/Super Admin access continues to work
+        $this->actingAs($this->deptAUser)
+            ->get(route('complaints.show', $deptAComplaint->uuid))
+            ->assertOk();
+        $this->actingAs($this->deptAUser)
+            ->post(route('complaints.transfer', $deptAComplaint->uuid), [
+                'transfer_department_id' => $this->deptB->id,
+            ])
+            ->assertRedirect(route('complaints.index'));
+        $this->assertEquals($this->deptB->id, (int) $deptAComplaint->fresh()->department_id);
+
+        // Unrestricted Super Admin can still view and transfer across departments
+        $this->actingAs($this->superAdmin)
+            ->get(route('complaints.show', $sourceAComplaintInDeptB->uuid))
+            ->assertOk();
+        $this->actingAs($this->superAdmin)
+            ->post(route('complaints.transfer', $sourceAComplaintInDeptB->uuid), [
+                'transfer_department_id' => $this->deptA->id,
+            ])
+            ->assertRedirect(route('complaints.index'));
+        $this->assertEquals($this->deptA->id, (int) $sourceAComplaintInDeptB->fresh()->department_id);
     }
 }

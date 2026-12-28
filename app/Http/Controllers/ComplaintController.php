@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Session;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Yajra\DataTables\Facades\DataTables;
 
@@ -126,7 +127,7 @@ class ComplaintController extends Controller
      */
     public function show(Complaint $complaint)
     {
-        Gate::authorize('view', $complaint);
+        Gate::authorize('viewInternal', $complaint);
 
         $complaint->load([
             'category',
@@ -170,6 +171,13 @@ class ComplaintController extends Controller
             || $complaint->isAwaitingVerification()
             || $complaint->resolutionSubmissions->isNotEmpty();
 
+        $approvedVerificationAttachments = (int) $complaint->complaint_status === Complaint::STATUS_RESOLVED
+            ? ($complaint->resolutionSubmissions
+                ->where('review_status', ComplaintResolutionSubmission::REVIEW_APPROVED)
+                ->sortByDesc('submission_no')
+                ->first()?->attachments ?? collect())
+            : collect();
+
         return view('complaints.show', get_defined_vars());
     }
 
@@ -182,7 +190,7 @@ class ComplaintController extends Controller
      */
     public function assigned(Request $request, Complaint $complaint)
     {
-        Gate::authorize('view', $complaint);
+        Gate::authorize('viewInternal', $complaint);
 
         if ($complaint->isAwaitingVerification()) {
             Session::flash('error', 'Cannot assign or re-assign a complaint while it is awaiting supervisor verification.');
@@ -216,7 +224,16 @@ class ComplaintController extends Controller
      */
     public function transfer(Request $request, Complaint $complaint)
     {
-        Gate::authorize('view', $complaint);
+        Gate::authorize('viewInternal', $complaint);
+
+        $user = Auth::user();
+        if (
+            !$user->hasUnrestrictedCmsComplaintAccess()
+            && ($user->hasRole('Department') || $user->role === 'Department')
+            && (empty($complaint->department_id) || !$user->departments()->whereKey($complaint->department_id)->exists())
+        ) {
+            abort(403, 'You can only transfer complaints currently assigned to your department.');
+        }
 
         if ($complaint->isAwaitingVerification()) {
             Session::flash('error', 'Cannot transfer a complaint while it is awaiting supervisor verification.');
@@ -251,7 +268,7 @@ class ComplaintController extends Controller
      */
     public function rejected(Complaint $complaint)
     {
-        Gate::authorize('view', $complaint);
+        Gate::authorize('viewInternal', $complaint);
 
         if ($complaint->isAwaitingVerification()) {
             return response()->json([
@@ -288,7 +305,10 @@ class ComplaintController extends Controller
             abort(403, 'Only users assigned to the complaint\'s current department can submit a resolution.');
         }
 
-        $result = DB::transaction(function () use ($request, $complaint, $user) {
+        $storedPrivatePaths = [];
+
+        try {
+            $result = DB::transaction(function () use ($request, $complaint, $user, &$storedPrivatePaths) {
             /** @var Complaint $locked */
             $locked = Complaint::whereKey($complaint->id)
                 ->lockForUpdate()
@@ -331,8 +351,8 @@ class ComplaintController extends Controller
                     'assigned_supervisor_id' => $locked->sourceModel()?->primary_supervisor_id,
                 ]);
 
-                $this->storeVerificationAttachment($request, 'attachment', 1, $locked, $submission, $user->id);
-                $this->storeVerificationAttachment($request, 'attachment_2', 2, $locked, $submission, $user->id);
+                $this->storeVerificationAttachment($request, 'attachment', 1, $locked, $submission, $user->id, $storedPrivatePaths);
+                $this->storeVerificationAttachment($request, 'attachment_2', 2, $locked, $submission, $user->id, $storedPrivatePaths);
 
                 $locked->pre_verification_status = $previousStatus;
                 $locked->complaint_status = Complaint::STATUS_AWAITING_VERIFICATION;
@@ -401,7 +421,13 @@ class ComplaintController extends Controller
                 'mode' => 'direct',
                 'message' => 'Complaint successfully resolved!',
             ];
-        });
+            });
+        } catch (\Throwable $e) {
+            foreach ($storedPrivatePaths as $path) {
+                Storage::disk('local')->delete($path);
+            }
+            throw $e;
+        }
 
         if (!$result['ok']) {
             Session::flash('error', $result['message']);
@@ -467,26 +493,13 @@ class ComplaintController extends Controller
                 : null;
             $submission->save();
 
-            // Sync final approved reply and evidence to legacy complaint columns for backward compatibility
-            $slot1Path = $submission->attachments->firstWhere('slot', 1)?->file_path;
-            $slot2Path = $submission->attachments->firstWhere('slot', 2)?->file_path;
-
+            // Sync final approved remarks to legacy complaint columns for exports and summary views.
+            // Verification attachments remain exclusively on the private (local) disk and are served
+            // only through the authenticated ComplaintVerificationAttachmentController route.
             if ((int) $submission->pre_submission_status === Complaint::STATUS_REOPENED) {
                 $locked->reopen_resolved_remarks = Str::limit($submission->department_remarks, 495, '...');
-                if ($slot1Path) {
-                    $locked->reopen_resolved_attachment = Str::limit($slot1Path, 30, '');
-                }
-                if ($slot2Path) {
-                    $locked->reopen_resolved_attachment_2 = Str::limit($slot2Path, 30, '');
-                }
             } else {
                 $locked->remarks = Str::limit($submission->department_remarks, 1245, '...');
-                if ($slot1Path) {
-                    $locked->resolved_attachment = Str::limit($slot1Path, 30, '');
-                }
-                if ($slot2Path) {
-                    $locked->resolved_attachment_2 = Str::limit($slot2Path, 30, '');
-                }
             }
 
             $locked->complaint_status = Complaint::STATUS_RESOLVED;
@@ -594,7 +607,7 @@ class ComplaintController extends Controller
      */
     public function reopened(Request $request, Complaint $complaint)
     {
-        Gate::authorize('view', $complaint);
+        Gate::authorize('viewInternal', $complaint);
 
         if ((int) $complaint->complaint_status !== Complaint::STATUS_RESOLVED) {
             Session::flash('error', 'Only resolved complaints can be reopened.');
@@ -624,7 +637,7 @@ class ComplaintController extends Controller
      */
     public function feedback(Request $request, Complaint $complaint)
     {
-        Gate::authorize('view', $complaint);
+        Gate::authorize('viewInternal', $complaint);
 
         if ((int) $complaint->complaint_status !== Complaint::STATUS_RESOLVED) {
             Session::flash('error', 'Feedback can only be recorded after a complaint is finally resolved.');
@@ -648,8 +661,8 @@ class ComplaintController extends Controller
     }
 
     /**
-     * Persist an immutable, versioned supporting evidence file for a verification submission.
-     * Filenames are kept <= 25 chars so syncing to live MySQL varchar(30) attachment columns on approval is always safe.
+     * Persist an immutable, versioned supporting evidence file on the private (local) disk
+     * so unapproved replies and attachments are never directly accessible via public storage.
      */
     protected function storeVerificationAttachment(
         Request $request,
@@ -657,30 +670,41 @@ class ComplaintController extends Controller
         int $slot,
         Complaint $complaint,
         ComplaintResolutionSubmission $submission,
-        int $userId
-    ): void {
+        int $userId,
+        array &$storedPrivatePaths
+    ): ?string {
         if (!$request->hasFile($inputName)) {
-            return;
+            return null;
         }
 
         $file = $request->file($inputName);
-        $extension = strtolower($file->getClientOriginalExtension() ?: $file->extension() ?: 'bin');
-        $safeExt = preg_replace('/[^a-z0-9]/', '', $extension) ?: 'bin';
-        $safeExt = substr($safeExt, 0, 5);
+        $allowedExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'doc', 'docx', 'ppt', 'pptx', 'mp4', 'mov', 'avi', 'mkv', 'webm'];
+        $guessedExt = strtolower((string) ($file->extension() ?: $file->getClientOriginalExtension()));
+        $safeExt = in_array($guessedExt, $allowedExtensions, true) ? $guessedExt : 'bin';
 
-        $fileName = 'v' . $submission->id . '_' . $slot . '_' . strtolower(Str::random(4)) . '.' . $safeExt;
-        $file->storeAs('complaints', $fileName, 'public');
+        $directory = 'verification-attachments/' . (int) $complaint->id;
+        $fileName = 'v' . (int) $submission->id . '_' . $slot . '_' . strtolower(Str::random(8)) . '.' . $safeExt;
+        $storedPath = $file->storeAs($directory, $fileName, 'local');
+
+        if ($storedPath === false || $storedPath === '') {
+            throw new \RuntimeException('Failed to store verification attachment on private storage.');
+        }
+
+        // Register immediately after disk write and BEFORE DB insert so any DB exception triggers cleanup
+        $storedPrivatePaths[] = $storedPath;
 
         ComplaintResolutionAttachment::create([
             'submission_id' => $submission->id,
             'complaint_id' => $complaint->id,
-            'file_path' => $fileName,
-            'original_name' => $file->getClientOriginalName(),
-            'mime_type' => $file->getClientMimeType(),
+            'file_path' => $storedPath,
+            'original_name' => basename((string) $file->getClientOriginalName()),
+            'mime_type' => $file->getMimeType() ?: $file->getClientMimeType(),
             'file_size' => $file->getSize(),
             'slot' => $slot,
             'uploaded_by' => $userId,
         ]);
+
+        return $storedPath;
     }
 
     public function edit(Complaint $complaint)

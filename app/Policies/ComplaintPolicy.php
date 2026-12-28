@@ -3,22 +3,20 @@
 namespace App\Policies;
 
 use App\Models\Complaint;
+use App\Models\ComplaintResolutionAttachment;
 use App\Models\User;
 
 class ComplaintPolicy
 {
     /**
-     * Determine whether the user can view a General CMS complaint.
-     * Enforces strict cross-source isolation for supervisors and source-scoped users.
+     * Determine whether the user has legitimate internal staff access to a General CMS complaint.
+     * Does NOT grant access merely because the user created/owns the complaint as a Complainant.
+     * Enforces strict cross-department and cross-source isolation.
      */
-    public function view(User $user, Complaint $complaint): bool
+    public function viewInternal(User $user, Complaint $complaint): bool
     {
         if ($user->hasUnrestrictedCmsComplaintAccess()) {
             return true;
-        }
-
-        if ($user->hasRole('Complainant') || $user->role === 'Complainant') {
-            return (int) $complaint->created_by === (int) $user->id;
         }
 
         if ($user->hasRole('Department') || $user->role === 'Department') {
@@ -38,6 +36,20 @@ class ComplaintPolicy
         }
 
         return false;
+    }
+
+    /**
+     * Determine whether the user can view a General CMS complaint via the citizen-facing interface.
+     * Grants access to legitimate internal staff (viewInternal) OR to a Complainant viewing their own complaint.
+     */
+    public function view(User $user, Complaint $complaint): bool
+    {
+        if ($this->viewInternal($user, $complaint)) {
+            return true;
+        }
+
+        return ($user->hasRole('Complainant') || $user->role === 'Complainant')
+            && (int) $complaint->created_by === (int) $user->id;
     }
 
     /**
@@ -142,5 +154,65 @@ class ComplaintPolicy
 
         // In-flight complaints remain visible to the source's supervisor even if verification was disabled
         return (int) $complaint->complaint_status === Complaint::STATUS_AWAITING_VERIFICATION;
+    }
+
+    /**
+     * Policy entry point for downloading a private verification submission attachment.
+     */
+    public function downloadVerificationAttachment(
+        User $user,
+        Complaint $complaint,
+        ComplaintResolutionAttachment $attachment
+    ): bool {
+        return self::canDownloadVerificationAttachment($user, $complaint, $attachment);
+    }
+
+    /**
+     * Authoritative server-side check (immune to Gate::before bypasses on malformed bindings)
+     * for downloading a private verification attachment.
+     *
+     * Rules:
+     * - Attachment and submission must belong to the given complaint.
+     * - Super Admin: allowed for any verification attachment belonging to this complaint.
+     * - Citizen (Complainant): allowed ONLY for their own complaint and ONLY for attachments
+     *   belonging to an APPROVED submission (preserving historical approved evidence across
+     *   reopen/resubmission cycles while permanently denying pending and returned submissions).
+     * - Internal staff (Admin, Control Room, designated source supervisor, assigned department user,
+     *   assigned Complaint_Sources user): allowed only if they pass ComplaintPolicy::view()
+     *   (strict cross-source and department ownership isolation).
+     */
+    public static function canDownloadVerificationAttachment(
+        User $user,
+        Complaint $complaint,
+        ComplaintResolutionAttachment $attachment
+    ): bool {
+        $attachment->loadMissing('submission');
+
+        if (
+            (int) $attachment->complaint_id !== (int) $complaint->id
+            || !$attachment->submission
+            || (int) $attachment->submission->complaint_id !== (int) $complaint->id
+        ) {
+            return false;
+        }
+
+        if ($user->hasRole('Super Admin')) {
+            return true;
+        }
+
+        $policy = new self();
+        if (!$policy->view($user, $complaint)) {
+            return false;
+        }
+
+        if (!$policy->viewInternal($user, $complaint)) {
+            // Citizen / creator-only access: strictly limited to APPROVED submissions of their own complaint,
+            // preserving historical approved evidence even if the complaint is later reopened or resubmitted,
+            // while permanently denying pending and returned submissions.
+            return (int) $complaint->created_by === (int) $user->id
+                && $attachment->submission->isApproved();
+        }
+
+        return true;
     }
 }

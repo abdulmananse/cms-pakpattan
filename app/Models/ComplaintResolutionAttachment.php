@@ -54,4 +54,24 @@ class ComplaintResolutionAttachment extends Model
         }
         return $bytes . ' B';
     }
+
+    public function isSafeImage(): bool
+    {
+        $ext = strtolower(pathinfo((string) $this->file_path, PATHINFO_EXTENSION));
+        return in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true);
+    }
+
+    public function downloadUrl(Complaint $complaint, bool $inline = false): string
+    {
+        $params = [
+            'complaint' => $complaint->uuid,
+            'attachment' => $this->id,
+        ];
+
+        if ($inline && $this->isSafeImage()) {
+            $params['inline'] = 1;
+        }
+
+        return route('complaints.verification.attachments.show', $params);
+    }
 }

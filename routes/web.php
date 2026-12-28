@@ -5,6 +5,7 @@ use App\Http\Controllers\Acl\PermissionGroupController;
 use App\Http\Controllers\Acl\RoleController;
 use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\ComplaintController;
+use App\Http\Controllers\ComplaintVerificationAttachmentController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\ContactCategoryController;
 use App\Http\Controllers\DepartmentController;
@@ -58,6 +59,7 @@ Route::middleware('auth')->group(function () {
     Route::post('complaints/resolved/{complaint}', [ComplaintController::class, 'resolved'])->name('complaints.resolved')->middleware('permission:Complaints Resolved');
     Route::post('complaints/{complaint}/verification/approve', [ComplaintController::class, 'approveVerification'])->name('complaints.verification.approve')->middleware('permission:Complaints Verify Resolution');
     Route::post('complaints/{complaint}/verification/return', [ComplaintController::class, 'returnVerification'])->name('complaints.verification.return')->middleware('permission:Complaints Verify Resolution');
+    Route::get('complaints/{complaint}/verification-attachments/{attachment}', [ComplaintVerificationAttachmentController::class, 'show'])->whereNumber('attachment')->name('complaints.verification.attachments.show');
     Route::post('complaints/reopened/{complaint}', [ComplaintController::class, 'reopened'])->name('complaints.reopened')->middleware('permission:Complaints Reopened');
     Route::post('complaints/feedback/{complaint}', [ComplaintController::class, 'feedback'])->name('complaints.feedback')->middleware('permission:Complaints Feedback');
 

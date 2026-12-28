@@ -60,10 +60,11 @@
                             @foreach($pendingSubmission->attachments as $att)
                                 @php
                                     $ext = strtolower(pathinfo($att->file_path, PATHINFO_EXTENSION));
-                                    $fileUrl = asset('storage/complaints/' . $att->file_path);
+                                    $downloadUrl = $att->downloadUrl($complaint);
+                                    $inlineUrl = $att->downloadUrl($complaint, true);
                                 @endphp
                                 <div class="text-center border rounded p-2 bg-white">
-                                    <a href="{{ $fileUrl }}" target="_blank" class="d-block">
+                                    <a href="{{ $downloadUrl }}" target="_blank" class="d-block">
                                         @if($ext === 'pdf')
                                             <img src="{{ asset('images/pdf_icon.png') }}" alt="PDF" style="width: 90px;" />
                                         @elseif(in_array($ext, ['doc', 'docx']))
@@ -72,8 +73,12 @@
                                             <img src="{{ asset('images/pptx_icon.png') }}" alt="Presentation" style="width: 90px;" />
                                         @elseif(in_array($ext, $videoExt))
                                             <img src="{{ asset('images/vlc_icon.png') }}" alt="Video" style="width: 90px;" />
+                                        @elseif($att->isSafeImage())
+                                            <img src="{{ $inlineUrl }}" alt="{{ $att->original_name }}" style="width: 120px;" />
                                         @else
-                                            <img src="{{ $fileUrl }}" alt="{{ $att->original_name }}" style="width: 120px;" />
+                                            <span class="btn btn-sm btn-outline-secondary my-3">
+                                                <i class="feather icon-download me-1"></i>Download File
+                                            </span>
                                         @endif
                                     </a>
                                     <small class="d-block text-muted mt-1" style="max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="{{ $att->original_name }}">

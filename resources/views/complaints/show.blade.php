@@ -269,6 +269,35 @@
                                                             </a>
                                                         @endif
 
+                                                        @if($complaint->complaint_status == 1 && isset($approvedVerificationAttachments) && $approvedVerificationAttachments->isNotEmpty())
+                                                            @if($complaint->attachment || $complaint->resolved_attachment)
+                                                                <img src="{{ asset('images/arrow.png') }}" alt="Arrow" style="border:none;width:50px;" />
+                                                            @endif
+                                                            @foreach($approvedVerificationAttachments as $att)
+                                                                @php
+                                                                    $resolvedExt = strtolower(pathinfo($att->file_path, PATHINFO_EXTENSION));
+                                                                    $videoExt = ['mp4', 'mov', 'avi', 'mkv', 'webm'];
+                                                                @endphp
+                                                                <a href="{{ $att->downloadUrl($complaint) }}" target="_blank" class="_ms-1" title="{{ $att->original_name }}">
+                                                                    @if($resolvedExt === 'pdf')
+                                                                        <img src="{{ asset('images/pdf_icon.png') }}" alt="PDF" />
+                                                                    @elseif(in_array($resolvedExt, ['doc', 'docx']))
+                                                                        <img src="{{ asset('images/doc_icon.jpg') }}" alt="Doc" />
+                                                                    @elseif(in_array($resolvedExt, ['ppt', 'pptx']))
+                                                                        <img src="{{ asset('images/pptx_icon.png') }}" alt="PPTX" />
+                                                                    @elseif(in_array($resolvedExt, $videoExt))
+                                                                        <img src="{{ asset('images/vlc_icon.png') }}" alt="Video" />
+                                                                    @elseif($att->isSafeImage())
+                                                                        <img src="{{ $att->downloadUrl($complaint, true) }}" alt="{{ $att->original_name }}" />
+                                                                    @else
+                                                                        <span class="btn btn-sm btn-outline-secondary">
+                                                                            <i class="feather icon-download me-1"></i>{{ $att->original_name }}
+                                                                        </span>
+                                                                    @endif
+                                                                </a>
+                                                            @endforeach
+                                                        @endif
+
                                                     </td>
                                                 </tr>
                                                 @if($complaint->transfer_from > 0)

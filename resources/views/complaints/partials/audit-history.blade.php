@@ -76,10 +76,7 @@
                             <small class="text-muted d-block mb-1">Evidence Attachments ({{ $sub->attachments->count() }})</small>
                             <div class="d-flex flex-wrap gap-2">
                                 @foreach($sub->attachments as $att)
-                                    @php
-                                        $fileUrl = asset('storage/complaints/' . $att->file_path);
-                                    @endphp
-                                    <a href="{{ $fileUrl }}" target="_blank" class="btn btn-sm btn-outline-secondary d-inline-flex align-items-center">
+                                    <a href="{{ $att->downloadUrl($complaint) }}" target="_blank" class="btn btn-sm btn-outline-secondary d-inline-flex align-items-center">
                                         <i class="feather icon-paperclip me-1"></i>
                                         <span>{{ $att->original_name }}</span>
                                         <small class="text-muted ms-1">({{ $att->formattedSize() }})</small>

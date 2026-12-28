@@ -309,6 +309,22 @@ class Complaint extends Model
             ->orderBy('submission_no', 'asc');
     }
 
+    public function approvedSubmissions(): HasMany
+    {
+        return $this->hasMany(ComplaintResolutionSubmission::class, 'complaint_id')
+            ->where('review_status', ComplaintResolutionSubmission::REVIEW_APPROVED)
+            ->orderByDesc('submission_no');
+    }
+
+    public function latestApprovedSubmission(): ?ComplaintResolutionSubmission
+    {
+        if ($this->relationLoaded('approvedSubmissions')) {
+            return $this->approvedSubmissions->first();
+        }
+
+        return $this->approvedSubmissions()->with('attachments')->first();
+    }
+
     public function logs(): HasMany
     {
         return $this->hasMany(ComplaintLog::class, 'complaint_id')

@@ -8,6 +8,7 @@ use App\Http\Requests\ComplaintRequest;
 use App\Models\Category;
 use App\Models\Complaint;
 use App\Models\User;
+use App\Policies\ComplaintPolicy;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -143,7 +144,32 @@ class FrontComplaintController extends Controller
                         $beforeImage = asset('images/vlc_icon.png');
                     }                                            
                 }
-                if($complaint->resolved_attachment) {
+                $approvedSubmission = $complaint->latestApprovedSubmission();
+
+                if ($approvedSubmission) {
+                    $approvedAttachment = $approvedSubmission->attachments->first();
+                    if (
+                        $approvedAttachment
+                        && Auth::check()
+                        && ComplaintPolicy::canDownloadVerificationAttachment(Auth::user(), $complaint, $approvedAttachment)
+                    ) {
+                        $ext = strtolower(pathinfo($approvedAttachment->file_path, PATHINFO_EXTENSION));
+                        $afterLink = $approvedAttachment->downloadUrl($complaint);
+                        if ($ext === 'pdf') {
+                            $afterImage = asset('images/pdf_icon.png');
+                        } elseif (in_array($ext, ['doc', 'docx'])) {
+                            $afterImage = asset('images/doc_icon.jpg');
+                        } elseif (in_array($ext, ['ppt', 'pptx'])) {
+                            $afterImage = asset('images/pptx_icon.png');
+                        } elseif (in_array($ext, $videoExt)) {
+                            $afterImage = asset('images/vlc_icon.png');
+                        } elseif ($approvedAttachment->isSafeImage()) {
+                            $afterImage = $approvedAttachment->downloadUrl($complaint, true);
+                        } else {
+                            $afterImage = asset('images/doc_icon.jpg');
+                        }
+                    }
+                } elseif ($complaint->resolved_attachment) {
                     $ext = strtolower(pathinfo($complaint->resolved_attachment, PATHINFO_EXTENSION));
                     $afterLink = $afterImage = asset('storage/complaints/' . $complaint->resolved_attachment);
                     if($ext === 'pdf') {
@@ -183,6 +209,14 @@ class FrontComplaintController extends Controller
     public function show(Complaint $complaint)
     {
         Gate::authorize('view', $complaint);
+
+        // Expose attachments from ALL approved submissions (never pending or returned)
+        // so historical approved evidence remains visible across reopen/resubmission cycles.
+        $approvedVerificationAttachments = $complaint->approvedSubmissions()
+            ->reorder('submission_no', 'asc')
+            ->with('attachments')
+            ->get()
+            ->flatMap(fn ($submission) => $submission->attachments);
 
         return view('front-complaints.show', get_defined_vars());
     }
