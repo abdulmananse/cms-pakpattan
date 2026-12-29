@@ -1372,4 +1372,155 @@ class SourceVerificationWorkflowTest extends TestCase
             ->assertRedirect(route('complaints.index'));
         $this->assertEquals($this->deptA->id, (int) $sourceAComplaintInDeptB->fresh()->department_id);
     }
+
+    public function test_cannot_clear_primary_supervisor_while_pending_verification_cases_exist_even_when_disabling_verification(): void
+    {
+        $complaint = $this->createComplaint($this->sourceVerified, $this->deptA);
+
+        // Submit complaint so sourceVerified now has a pending verification case (status = 5)
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $complaint->uuid), [
+            'remarks' => 'Pending reply while supervisor config is edited.',
+            'attachment' => UploadedFile::fake()->image('pending_cfg.jpg'),
+        ])->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $this->assertEquals(Complaint::STATUS_AWAITING_VERIFICATION, (int) $complaint->fresh()->complaint_status);
+        $initialLogCount = SourceVerificationLog::where('source_id', $this->sourceVerified->id)->count();
+
+        // 1. Disabling verification while clearing primary_supervisor_id MUST be rejected
+        $this->actingAs($this->superAdmin)->put(route('sources.update', $this->sourceVerified->uuid), [
+            'name' => $this->sourceVerified->name,
+            'ordering' => $this->sourceVerified->ordering,
+            'verification_config_present' => '1',
+            'requires_verification' => '0',
+            'primary_supervisor_id' => '',
+        ])->assertSessionHasErrors('primary_supervisor_id');
+
+        $this->sourceVerified->refresh();
+        $this->assertTrue((bool) $this->sourceVerified->requires_verification);
+        $this->assertEquals($this->supervisorA->id, (int) $this->sourceVerified->primary_supervisor_id);
+        $this->assertEquals($initialLogCount, SourceVerificationLog::where('source_id', $this->sourceVerified->id)->count());
+
+        // 2. Keeping verification enabled while clearing primary_supervisor_id MUST also be rejected
+        $this->actingAs($this->superAdmin)->put(route('sources.update', $this->sourceVerified->uuid), [
+            'name' => $this->sourceVerified->name,
+            'ordering' => $this->sourceVerified->ordering,
+            'verification_config_present' => '1',
+            'requires_verification' => '1',
+            'primary_supervisor_id' => '',
+        ])->assertSessionHasErrors('primary_supervisor_id');
+
+        // 3. Disabling verification while replacing primary supervisor with another active eligible supervisor SUCCEEDS
+        $this->actingAs($this->superAdmin)->put(route('sources.update', $this->sourceVerified->uuid), [
+            'name' => $this->sourceVerified->name,
+            'ordering' => $this->sourceVerified->ordering,
+            'verification_config_present' => '1',
+            'requires_verification' => '0',
+            'primary_supervisor_id' => $this->supervisorC->id,
+        ])->assertRedirect(route('sources.index'))->assertSessionHas('warning');
+
+        $this->sourceVerified->refresh();
+        $this->assertFalse((bool) $this->sourceVerified->requires_verification);
+        $this->assertEquals($this->supervisorC->id, (int) $this->sourceVerified->primary_supervisor_id);
+
+        // Historical submission record retains original assigned_supervisor_id (Supervisor A)
+        $submission = $complaint->resolutionSubmissions()->where('submission_no', 1)->firstOrFail();
+        $this->assertEquals($this->supervisorA->id, (int) $submission->assigned_supervisor_id);
+
+        // Old supervisor A can no longer review; new supervisor C CAN review & approve the pending case
+        $this->actingAs($this->supervisorA)
+            ->post(route('complaints.verification.approve', $complaint->uuid), [
+                'supervisor_remarks' => 'Old supervisor attempt.',
+            ])
+            ->assertForbidden();
+
+        $this->actingAs($this->supervisorC)
+            ->get(route('complaints.show', $complaint->uuid))
+            ->assertOk();
+        $this->actingAs($this->supervisorC)
+            ->post(route('complaints.verification.approve', $complaint->uuid), [
+                'supervisor_remarks' => 'Approved by replacement supervisor while verification disabled.',
+            ])
+            ->assertRedirect(route('complaints.show', $complaint->uuid));
+
+        $this->assertEquals(Complaint::STATUS_RESOLVED, (int) $complaint->fresh()->complaint_status);
+        $this->assertEquals($this->supervisorC->id, (int) $submission->fresh()->reviewed_by);
+        $this->assertEquals($this->supervisorA->id, (int) $submission->fresh()->assigned_supervisor_id);
+
+        // 4. Once NO pending verification cases remain, clearing primary_supervisor_id with verification disabled succeeds
+        $this->actingAs($this->superAdmin)->put(route('sources.update', $this->sourceVerified->uuid), [
+            'name' => $this->sourceVerified->name,
+            'ordering' => $this->sourceVerified->ordering,
+            'verification_config_present' => '1',
+            'requires_verification' => '0',
+            'primary_supervisor_id' => '',
+        ])->assertRedirect(route('sources.index'));
+
+        $this->assertNull($this->sourceVerified->fresh()->primary_supervisor_id);
+    }
+
+    public function test_super_admin_cannot_approve_own_submission_but_can_override_approve_others_submissions(): void
+    {
+        // Grant Super Admin department membership on Dept A so they can legitimately submit a resolution
+        $this->superAdmin->departments()->sync([$this->deptA->id]);
+
+        $ownSubmittedComplaint = $this->createComplaint($this->sourceVerified, $this->deptA);
+        $otherSubmittedComplaint = $this->createComplaint($this->sourceVerified, $this->deptA);
+
+        // 1. Super Admin submits a resolution on ownSubmittedComplaint
+        $this->actingAs($this->superAdmin)->post(route('complaints.resolved', $ownSubmittedComplaint->uuid), [
+            'remarks' => 'Resolution submitted by Super Admin acting for Dept A.',
+            'attachment' => UploadedFile::fake()->image('sa_submitted.jpg'),
+        ])->assertRedirect(route('complaints.show', $ownSubmittedComplaint->uuid));
+
+        $ownSubmittedComplaint->refresh();
+        $this->assertEquals(Complaint::STATUS_AWAITING_VERIFICATION, (int) $ownSubmittedComplaint->complaint_status);
+
+        // Super Admin MUST NOT be able to approve or return their own submission (even via Super Admin override)
+        $this->actingAs($this->superAdmin)->post(route('complaints.verification.approve', $ownSubmittedComplaint->uuid), [
+            'supervisor_remarks' => 'Attempting self-approval as Super Admin.',
+        ])->assertForbidden();
+
+        $this->actingAs($this->superAdmin)->post(route('complaints.verification.return', $ownSubmittedComplaint->uuid), [
+            'supervisor_remarks' => 'Attempting self-return as Super Admin.',
+        ])->assertForbidden();
+
+        $this->assertEquals(Complaint::STATUS_AWAITING_VERIFICATION, (int) $ownSubmittedComplaint->fresh()->complaint_status);
+
+        // Designated source supervisor (a different user) CAN still approve Super Admin's submission
+        $this->actingAs($this->supervisorA)->post(route('complaints.verification.approve', $ownSubmittedComplaint->uuid), [
+            'supervisor_remarks' => 'Independently verified by source supervisor.',
+        ])->assertRedirect(route('complaints.show', $ownSubmittedComplaint->uuid));
+
+        $this->assertEquals(Complaint::STATUS_RESOLVED, (int) $ownSubmittedComplaint->fresh()->complaint_status);
+
+        // 2. Another user (Dept A officer) submits a resolution on otherSubmittedComplaint
+        $this->actingAs($this->deptAUser)->post(route('complaints.resolved', $otherSubmittedComplaint->uuid), [
+            'remarks' => 'Resolution submitted by Dept A officer.',
+            'attachment' => UploadedFile::fake()->image('dept_submitted.jpg'),
+        ])->assertRedirect(route('complaints.show', $otherSubmittedComplaint->uuid));
+
+        // Super Admin override still requires mandatory remarks
+        $this->actingAs($this->superAdmin)->post(route('complaints.verification.approve', $otherSubmittedComplaint->uuid), [
+            'supervisor_remarks' => '',
+        ])->assertSessionHasErrors('supervisor_remarks');
+
+        // Super Admin CAN emergency-override approve another user's submission with mandatory remarks and full audit trail
+        $this->actingAs($this->superAdmin)->post(route('complaints.verification.approve', $otherSubmittedComplaint->uuid), [
+            'supervisor_remarks' => 'Emergency override approval for Dept A officer submission.',
+        ])->assertRedirect(route('complaints.show', $otherSubmittedComplaint->uuid));
+
+        $otherSubmittedComplaint->refresh();
+        $this->assertEquals(Complaint::STATUS_RESOLVED, (int) $otherSubmittedComplaint->complaint_status);
+        $this->assertTrue((bool) $otherSubmittedComplaint->verified_via_override);
+        $this->assertEquals($this->superAdmin->id, (int) $otherSubmittedComplaint->verified_by);
+
+        $overrideSub = $otherSubmittedComplaint->resolutionSubmissions()->where('submission_no', 1)->firstOrFail();
+        $this->assertTrue((bool) $overrideSub->is_super_admin_override);
+        $this->assertEquals($this->superAdmin->id, (int) $overrideSub->reviewed_by);
+        $this->assertDatabaseHas('complaint_logs', [
+            'complaint_id' => $otherSubmittedComplaint->id,
+            'type' => 'override_verify_approved',
+            'submission_id' => $overrideSub->id,
+        ]);
+    }
 }

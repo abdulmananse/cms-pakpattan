@@ -4,6 +4,7 @@ namespace App\Policies;
 
 use App\Models\Complaint;
 use App\Models\ComplaintResolutionAttachment;
+use App\Models\ComplaintResolutionSubmission;
 use App\Models\User;
 
 class ComplaintPolicy
@@ -96,6 +97,18 @@ class ComplaintPolicy
 
         $complaint->loadMissing('source', 'latestSubmission');
 
+        // Enforce self-approval/self-review prohibition consistently for all users, including Super Admin
+        $pendingSubmission = $complaint->latestSubmission;
+        if (!$pendingSubmission || !$pendingSubmission->isPending()) {
+            $pendingSubmission = $complaint->resolutionSubmissions()
+                ->where('review_status', ComplaintResolutionSubmission::REVIEW_PENDING)
+                ->orderByDesc('submission_no')
+                ->first();
+        }
+        if ($pendingSubmission && (int) $pendingSubmission->submitted_by === (int) $user->id) {
+            return false;
+        }
+
         if ($user->hasRole('Super Admin')) {
             return true;
         }
@@ -110,11 +123,6 @@ class ComplaintPolicy
         }
 
         if ((int) $source->primary_supervisor_id !== (int) $user->id) {
-            return false;
-        }
-
-        // Prevent self-approval if a user happens to be both department submitter and source supervisor
-        if ($complaint->latestSubmission && (int) $complaint->latestSubmission->submitted_by === (int) $user->id) {
             return false;
         }
 

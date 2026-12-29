@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Session;
+use Illuminate\Validation\ValidationException;
 use Yajra\DataTables\Facades\DataTables;
 
 class SourceController extends Controller
@@ -178,12 +179,22 @@ class SourceController extends Controller
         $inFlightWarning = null;
 
         DB::transaction(function () use ($request, $source, &$data, $canConfigureVerification, &$inFlightWarning) {
-            $oldRequires = (bool) $source->requires_verification;
-            $oldSupervisorId = $source->primary_supervisor_id ? (int) $source->primary_supervisor_id : null;
+            /** @var Source $lockedSource */
+            $lockedSource = Source::whereKey($source->id)->lockForUpdate()->firstOrFail();
+
+            $oldRequires = (bool) $lockedSource->requires_verification;
+            $oldSupervisorId = $lockedSource->primary_supervisor_id ? (int) $lockedSource->primary_supervisor_id : null;
 
             if ($canConfigureVerification && $request->has('verification_config_present')) {
                 $newRequires = (bool) $request->input('requires_verification', false);
                 $newSupervisorId = $request->input('primary_supervisor_id') ? (int) $request->input('primary_supervisor_id') : null;
+
+                $pendingCount = $lockedSource->awaiting_verification_complaints()->count();
+                if ($newSupervisorId === null && $pendingCount > 0) {
+                    throw ValidationException::withMessages([
+                        'primary_supervisor_id' => 'Cannot remove the primary supervisor while complaints are awaiting supervisor verification for this source. Assign another active supervisor instead.',
+                    ]);
+                }
 
                 $data['requires_verification'] = $newRequires;
                 $data['primary_supervisor_id'] = $newSupervisorId;
@@ -194,7 +205,7 @@ class SourceController extends Controller
                     $data['verification_updated_at'] = now();
                 }
 
-                $source->update($data);
+                $lockedSource->update($data);
 
                 if ($newSupervisorId) {
                     $this->ensureSupervisorPermission($newSupervisorId);
@@ -202,7 +213,7 @@ class SourceController extends Controller
 
                 if ($configChanged) {
                     SourceVerificationLog::create([
-                        'source_id' => $source->id,
+                        'source_id' => $lockedSource->id,
                         'changed_by' => Auth::id(),
                         'old_requires_verification' => $oldRequires,
                         'new_requires_verification' => $newRequires,
@@ -212,14 +223,11 @@ class SourceController extends Controller
                     ]);
                 }
 
-                if ($oldRequires && !$newRequires) {
-                    $pendingCount = $source->awaiting_verification_complaints()->count();
-                    if ($pendingCount > 0) {
-                        $inFlightWarning = "Verification disabled for future submissions. {$pendingCount} complaint(s) currently awaiting verification remain in the verification queue until an authorized decision is made.";
-                    }
+                if ($oldRequires && !$newRequires && $pendingCount > 0) {
+                    $inFlightWarning = "Verification disabled for future submissions. {$pendingCount} complaint(s) currently awaiting verification remain in the verification queue until an authorized decision is made.";
                 }
             } else {
-                $source->update($data);
+                $lockedSource->update($data);
             }
         });
 
