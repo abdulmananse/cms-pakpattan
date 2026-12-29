@@ -31,17 +31,36 @@ class RevenueComplaintActionController extends Controller
         $storedPrivatePaths = [];
 
         try {
-            DB::transaction(function () use ($request, $revenue_complaint, $user, $recipient, &$storedPrivatePaths) {
-                $stack = $revenue_complaint->custody_stack ?? [];
+            $result = DB::transaction(function () use ($request, $revenue_complaint, $user, $recipient, &$storedPrivatePaths) {
+                /** @var RevenueComplaint $locked */
+                $locked = RevenueComplaint::whereKey($revenue_complaint->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if (!$locked->canBeForwardedBy($user)) {
+                    return [
+                        'ok' => false,
+                        'message' => 'This complaint can no longer be forwarded because its status or custody has changed.',
+                    ];
+                }
+
+                if ((int) $recipient->id === (int) $locked->current_holder_id) {
+                    return [
+                        'ok' => false,
+                        'message' => 'Cannot forward the complaint to yourself.',
+                    ];
+                }
+
+                $stack = $locked->custody_stack ?? [];
                 $stack[] = (int) $recipient->id;
 
-                $revenue_complaint->custody_stack = $stack;
-                $revenue_complaint->current_holder_id = $recipient->id;
-                $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
-                $revenue_complaint->save();
+                $locked->custody_stack = $stack;
+                $locked->current_holder_id = $recipient->id;
+                $locked->status = RevenueComplaintStatus::IN_PROCESS;
+                $locked->save();
 
                 $log = RevenueComplaintLog::create([
-                    'revenue_complaint_id' => $revenue_complaint->id,
+                    'revenue_complaint_id' => $locked->id,
                     'user_id' => $user->id,
                     'action' => 'forwarded',
                     'from_user_id' => $user->id,
@@ -53,7 +72,7 @@ class RevenueComplaintActionController extends Controller
                     foreach ($request->file('attachments') as $file) {
                         $this->attachmentStorage->storePrivate(
                             $file,
-                            $revenue_complaint,
+                            $locked,
                             $log,
                             $user->id,
                             'forwarding',
@@ -61,10 +80,17 @@ class RevenueComplaintActionController extends Controller
                         );
                     }
                 }
+
+                return ['ok' => true];
             });
         } catch (\Throwable $e) {
             $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
             throw $e;
+        }
+
+        if (!$result['ok']) {
+            return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
+                ->with('error', $result['message']);
         }
 
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
@@ -77,28 +103,42 @@ class RevenueComplaintActionController extends Controller
     public function sendBack(SendBackRevenueComplaintRequest $request, RevenueComplaint $revenue_complaint)
     {
         $user = Auth::user();
-        $stack = $revenue_complaint->custody_stack ?? [];
-
-        if (count($stack) <= 1) {
-            return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
-                ->with('error', 'Cannot send back: You are the root creator of this complaint.');
-        }
-
         $storedPrivatePaths = [];
 
         try {
-            DB::transaction(function () use ($request, $revenue_complaint, $user, $stack, &$storedPrivatePaths) {
+            $result = DB::transaction(function () use ($request, $revenue_complaint, $user, &$storedPrivatePaths) {
+                /** @var RevenueComplaint $locked */
+                $locked = RevenueComplaint::whereKey($revenue_complaint->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $stack = $locked->custody_stack ?? [];
+
+                if (count($stack) <= 1) {
+                    return [
+                        'ok' => false,
+                        'message' => 'Cannot send back: You are the root creator of this complaint.',
+                    ];
+                }
+
+                if (!$locked->canBeSentBackBy($user)) {
+                    return [
+                        'ok' => false,
+                        'message' => 'This complaint can no longer be sent back because its status or custody has changed.',
+                    ];
+                }
+
                 // Pop current holder from custody stack
                 array_pop($stack);
                 $previousHolderId = (int) end($stack);
 
-                $revenue_complaint->custody_stack = array_values($stack);
-                $revenue_complaint->current_holder_id = $previousHolderId;
-                $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
-                $revenue_complaint->save();
+                $locked->custody_stack = array_values($stack);
+                $locked->current_holder_id = $previousHolderId;
+                $locked->status = RevenueComplaintStatus::IN_PROCESS;
+                $locked->save();
 
                 $log = RevenueComplaintLog::create([
-                    'revenue_complaint_id' => $revenue_complaint->id,
+                    'revenue_complaint_id' => $locked->id,
                     'user_id' => $user->id,
                     'action' => 'sent_back',
                     'from_user_id' => $user->id,
@@ -110,7 +150,7 @@ class RevenueComplaintActionController extends Controller
                     foreach ($request->file('attachments') as $file) {
                         $this->attachmentStorage->storePrivate(
                             $file,
-                            $revenue_complaint,
+                            $locked,
                             $log,
                             $user->id,
                             'send_back',
@@ -118,13 +158,23 @@ class RevenueComplaintActionController extends Controller
                         );
                     }
                 }
+
+                return [
+                    'ok' => true,
+                    'previous_holder_id' => $previousHolderId,
+                ];
             });
         } catch (\Throwable $e) {
             $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
             throw $e;
         }
 
-        $prevUser = User::find($revenue_complaint->current_holder_id);
+        if (!$result['ok']) {
+            return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
+                ->with('error', $result['message']);
+        }
+
+        $prevUser = User::find($result['previous_holder_id']);
         $prevLabel = $prevUser ? $prevUser->official_label : 'previous holder';
 
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
@@ -179,15 +229,27 @@ class RevenueComplaintActionController extends Controller
         $storedPrivatePaths = [];
 
         try {
-            DB::transaction(function () use ($request, $revenue_complaint, $user, &$storedPrivatePaths) {
-                $revenue_complaint->status = RevenueComplaintStatus::CLOSED;
-                $revenue_complaint->closed_by = $user->id;
-                $revenue_complaint->closed_at = now();
-                $revenue_complaint->closing_comments = $request->closing_comments;
-                $revenue_complaint->save();
+            $result = DB::transaction(function () use ($request, $revenue_complaint, $user, &$storedPrivatePaths) {
+                /** @var RevenueComplaint $locked */
+                $locked = RevenueComplaint::whereKey($revenue_complaint->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if (!$locked->canBeClosedBy($user)) {
+                    return [
+                        'ok' => false,
+                        'message' => 'This complaint can no longer be closed because its status or custody has changed.',
+                    ];
+                }
+
+                $locked->status = RevenueComplaintStatus::CLOSED;
+                $locked->closed_by = $user->id;
+                $locked->closed_at = now();
+                $locked->closing_comments = $request->closing_comments;
+                $locked->save();
 
                 $log = RevenueComplaintLog::create([
-                    'revenue_complaint_id' => $revenue_complaint->id,
+                    'revenue_complaint_id' => $locked->id,
                     'user_id' => $user->id,
                     'action' => 'closed',
                     'comments' => $request->closing_comments,
@@ -196,21 +258,31 @@ class RevenueComplaintActionController extends Controller
                 if ($request->hasFile('attachment')) {
                     $this->attachmentStorage->storePrivate(
                         $request->file('attachment'),
-                        $revenue_complaint,
+                        $locked,
                         $log,
                         $user->id,
                         'closing',
                         $storedPrivatePaths
                     );
                 }
+
+                return [
+                    'ok' => true,
+                    'complaint_number' => $locked->complaint_number,
+                ];
             });
         } catch (\Throwable $e) {
             $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
             throw $e;
         }
 
+        if (!$result['ok']) {
+            return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
+                ->with('error', $result['message']);
+        }
+
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
-            ->with('success', "Complaint {$revenue_complaint->complaint_number} closed successfully.");
+            ->with('success', "Complaint {$result['complaint_number']} closed successfully.");
     }
 
     /**
@@ -220,25 +292,47 @@ class RevenueComplaintActionController extends Controller
     {
         $user = Auth::user();
 
-        DB::transaction(function () use ($request, $revenue_complaint, $user) {
-            $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
-            $revenue_complaint->reopened_by = $user->id;
-            $revenue_complaint->reopened_at = now();
-            $revenue_complaint->reopening_reason = $request->reopening_reason;
-            $revenue_complaint->current_holder_id = $user->id;
+        $result = DB::transaction(function () use ($request, $revenue_complaint, $user) {
+            /** @var RevenueComplaint $locked */
+            $locked = RevenueComplaint::whereKey($revenue_complaint->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (!$locked->canBeReopenedBy($user)) {
+                return [
+                    'ok' => false,
+                    'message' => 'This complaint can no longer be reopened because its status has changed.',
+                ];
+            }
+
+            $locked->status = RevenueComplaintStatus::IN_PROCESS;
+            $locked->reopened_by = $user->id;
+            $locked->reopened_at = now();
+            $locked->reopening_reason = $request->reopening_reason;
+            $locked->current_holder_id = $user->id;
             // Start a new active custody stack with the reopening user (Amendment 5)
-            $revenue_complaint->custody_stack = [$user->id];
-            $revenue_complaint->save();
+            $locked->custody_stack = [$user->id];
+            $locked->save();
 
             RevenueComplaintLog::create([
-                'revenue_complaint_id' => $revenue_complaint->id,
+                'revenue_complaint_id' => $locked->id,
                 'user_id' => $user->id,
                 'action' => 'reopened',
                 'comments' => $request->reopening_reason,
             ]);
+
+            return [
+                'ok' => true,
+                'complaint_number' => $locked->complaint_number,
+            ];
         });
 
+        if (!$result['ok']) {
+            return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
+                ->with('error', $result['message']);
+        }
+
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
-            ->with('success', "Complaint {$revenue_complaint->complaint_number} reopened successfully.");
+            ->with('success', "Complaint {$result['complaint_number']} reopened successfully.");
     }
 }

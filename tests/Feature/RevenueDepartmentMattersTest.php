@@ -1184,4 +1184,209 @@ class RevenueDepartmentMattersTest extends TestCase
         $resp = $this->actingAs($restrictedUser)->get(route('dashboard'));
         $resp->assertStatus(403);
     }
+
+    /** @test */
+    public function forwarding_rejects_inactive_general_cms_and_complainant_recipients_and_denies_attachment_access()
+    {
+        Storage::fake('public');
+        Storage::fake('local');
+
+        // Create complaint with an initial private attachment held by officerA
+        $this->actingAs($this->officerA)->post(route('revenue-matters.complaints.store'), [
+            'citizen_name' => 'Recipient Validation Citizen',
+            'subject' => 'Recipient Security Test',
+            'description' => 'Testing forwarding recipient enforcement.',
+            'attachments' => [
+                UploadedFile::fake()->create('initial_record.pdf', 100, 'application/pdf'),
+            ],
+        ])->assertRedirect();
+
+        $complaint = RevenueComplaint::firstOrFail();
+        $attachment = $complaint->attachments()->firstOrFail();
+
+        // 1. Inactive Revenue officer
+        $inactiveOfficer = User::create([
+            'name' => 'Inactive Revenue Officer',
+            'username' => 'inactive_rev_off',
+            'email' => 'inactive_rev@example.com',
+            'password' => bcrypt('password'),
+            'designation' => 'Tehsildar',
+        ]);
+        $inactiveOfficer->assignRole('Revenue Department');
+        $inactiveOfficer->is_active = 0;
+        $inactiveOfficer->save();
+
+        // 2. General CMS-only Department user (no Revenue role/permission)
+        $deptRole = Role::firstOrCreate(['name' => 'Department', 'guard_name' => 'web']);
+        $generalCmsUser = User::create([
+            'name' => 'General CMS Officer',
+            'username' => 'general_cms_only',
+            'email' => 'general_cms@example.com',
+            'password' => bcrypt('password'),
+            'role' => 'Department',
+        ]);
+        $generalCmsUser->assignRole($deptRole);
+
+        // 3. Complainant user
+        $complainantRole = Role::firstOrCreate(['name' => 'Complainant', 'guard_name' => 'web']);
+        $complainantUser = User::create([
+            'name' => 'Citizen Complainant',
+            'username' => '3520277777777',
+            'email' => 'citizen_comp@example.com',
+            'password' => bcrypt('password'),
+            'role' => 'Complainant',
+        ]);
+        $complainantUser->assignRole($complainantRole);
+
+        // Attempt to forward to each disallowed recipient: all MUST fail validation and NEVER grant access
+        foreach ([$inactiveOfficer, $generalCmsUser, $complainantUser] as $invalidRecipient) {
+            $this->actingAs($this->officerA)
+                ->post(route('revenue-matters.complaints.forward', $complaint), [
+                    'recipient_id' => $invalidRecipient->id,
+                    'instructions' => 'Unauthorized forward attempt.',
+                ])
+                ->assertSessionHasErrors('recipient_id');
+
+            // Custody unchanged
+            $this->assertEquals($this->officerA->id, (int) $complaint->fresh()->current_holder_id);
+
+            // Disallowed recipient cannot view complaint OR download its attachment
+            $this->actingAs($invalidRecipient)
+                ->get(route('revenue-matters.complaints.show', $complaint))
+                ->assertForbidden();
+            $this->actingAs($invalidRecipient)
+                ->get(route('revenue-matters.complaints.attachments.show', [$complaint, $attachment->id]))
+                ->assertForbidden();
+        }
+
+        // Active authorized Revenue officer CAN receive the complaint and access its attachment
+        $this->actingAs($this->officerA)
+            ->post(route('revenue-matters.complaints.forward', $complaint), [
+                'recipient_id' => $this->officerB->id,
+                'instructions' => 'Legitimate forward to active Revenue officer.',
+            ])
+            ->assertRedirect(route('revenue-matters.complaints.show', $complaint));
+
+        $this->assertEquals($this->officerB->id, (int) $complaint->fresh()->current_holder_id);
+        $this->actingAs($this->officerB)
+            ->get(route('revenue-matters.complaints.attachments.show', [$complaint, $attachment->id]))
+            ->assertOk();
+    }
+
+    /** @test */
+    public function locked_workflow_actions_reject_stale_concurrent_custody_and_status_mutations()
+    {
+        Storage::fake('public');
+        Storage::fake('local');
+
+        $complaint = RevenueComplaint::create([
+            'citizen_name' => 'Concurrency Test Citizen',
+            'subject' => 'Custody Lock Test',
+            'description' => 'Verifying lockForUpdate state rechecks.',
+            'creator_id' => $this->officerA->id,
+            'current_holder_id' => $this->officerA->id,
+            'custody_stack' => [$this->officerA->id],
+            'status' => RevenueComplaintStatus::OPEN,
+        ]);
+
+        // Snapshot a stale in-memory copy BEFORE a competing request forwards the complaint
+        $staleBeforeForward = RevenueComplaint::findOrFail($complaint->id);
+
+        // Request 1 succeeds: officerA forwards to officerB
+        $this->actingAs($this->officerA)
+            ->post(route('revenue-matters.complaints.forward', $complaint), [
+                'recipient_id' => $this->officerB->id,
+                'instructions' => 'First legitimate forward.',
+            ])
+            ->assertRedirect(route('revenue-matters.complaints.show', $complaint));
+
+        $this->assertEquals([$this->officerA->id, $this->officerB->id], $complaint->fresh()->custody_stack);
+
+        // Conflicting simultaneous forward using stale model: must be rejected cleanly inside lockForUpdate()
+        $this->actingAs($this->officerA);
+        $staleForwardReq = \App\Http\Requests\Revenue\ForwardRevenueComplaintRequest::create(
+            route('revenue-matters.complaints.forward', $staleBeforeForward),
+            'POST',
+            [
+                'recipient_id' => $this->officerC->id,
+                'instructions' => 'Conflicting simultaneous forward.',
+            ]
+        );
+        $staleForwardResp = app(\App\Http\Controllers\Revenue\RevenueComplaintActionController::class)
+            ->forward($staleForwardReq, $staleBeforeForward);
+
+        $this->assertTrue($staleForwardResp->isRedirect());
+        $this->assertNotNull(session('error'));
+        $this->assertEquals([$this->officerA->id, $this->officerB->id], $complaint->fresh()->custody_stack);
+        $this->assertEquals($this->officerB->id, (int) $complaint->fresh()->current_holder_id);
+        $this->assertEquals(1, $complaint->logs()->where('action', 'forwarded')->count());
+
+        // Snapshot stale model while held by officerB, then officerB sends back to officerA
+        $staleBeforeSendBack = RevenueComplaint::findOrFail($complaint->id);
+        $this->actingAs($this->officerB)
+            ->post(route('revenue-matters.complaints.sendBack', $complaint), [
+                'report' => 'First legitimate send back.',
+            ])
+            ->assertRedirect(route('revenue-matters.complaints.show', $complaint));
+
+        $this->assertEquals([$this->officerA->id], $complaint->fresh()->custody_stack);
+
+        // Conflicting simultaneous sendBack using stale model must NOT pop stack twice
+        $this->actingAs($this->officerB);
+        $staleSendBackReq = \App\Http\Requests\Revenue\SendBackRevenueComplaintRequest::create(
+            route('revenue-matters.complaints.sendBack', $staleBeforeSendBack),
+            'POST',
+            ['report' => 'Conflicting simultaneous send back.']
+        );
+        $staleSendBackResp = app(\App\Http\Controllers\Revenue\RevenueComplaintActionController::class)
+            ->sendBack($staleSendBackReq, $staleBeforeSendBack);
+
+        $this->assertTrue($staleSendBackResp->isRedirect());
+        $this->assertEquals([$this->officerA->id], $complaint->fresh()->custody_stack);
+        $this->assertEquals(1, $complaint->logs()->where('action', 'sent_back')->count());
+
+        // Snapshot stale open model, then officerA closes complaint; conflicting close must be rejected
+        $staleBeforeClose = RevenueComplaint::findOrFail($complaint->id);
+        $this->actingAs($this->officerA)
+            ->post(route('revenue-matters.complaints.close', $complaint), [
+                'closing_comments' => 'First legitimate close.',
+            ])
+            ->assertRedirect(route('revenue-matters.complaints.show', $complaint));
+
+        $this->assertEquals(RevenueComplaintStatus::CLOSED, $complaint->fresh()->status);
+
+        $this->actingAs($this->officerA);
+        $staleCloseReq = \App\Http\Requests\Revenue\CloseRevenueComplaintRequest::create(
+            route('revenue-matters.complaints.close', $staleBeforeClose),
+            'POST',
+            ['closing_comments' => 'Conflicting simultaneous close.']
+        );
+        app(\App\Http\Controllers\Revenue\RevenueComplaintActionController::class)
+            ->close($staleCloseReq, $staleBeforeClose);
+
+        $this->assertEquals(1, $complaint->logs()->where('action', 'closed')->count());
+
+        // Snapshot stale closed model, then officerA reopens; conflicting reopen must be rejected
+        $staleBeforeReopen = RevenueComplaint::findOrFail($complaint->id);
+        $this->actingAs($this->officerA)
+            ->post(route('revenue-matters.complaints.reopen', $complaint), [
+                'reopening_reason' => 'First legitimate reopen.',
+            ])
+            ->assertRedirect(route('revenue-matters.complaints.show', $complaint));
+
+        $this->assertEquals(RevenueComplaintStatus::IN_PROCESS, $complaint->fresh()->status);
+
+        $this->actingAs($this->superAdmin);
+        $staleReopenReq = \App\Http\Requests\Revenue\ReopenRevenueComplaintRequest::create(
+            route('revenue-matters.complaints.reopen', $staleBeforeReopen),
+            'POST',
+            ['reopening_reason' => 'Conflicting simultaneous reopen.']
+        );
+        app(\App\Http\Controllers\Revenue\RevenueComplaintActionController::class)
+            ->reopen($staleReopenReq, $staleBeforeReopen);
+
+        $this->assertEquals(1, $complaint->logs()->where('action', 'reopened')->count());
+        $this->assertEquals($this->officerA->id, (int) $complaint->fresh()->current_holder_id);
+        $this->assertEquals([$this->officerA->id], $complaint->fresh()->custody_stack);
+    }
 }
