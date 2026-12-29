@@ -5,6 +5,7 @@ use App\Http\Controllers\Acl\PermissionGroupController;
 use App\Http\Controllers\Acl\RoleController;
 use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\ComplaintController;
+use App\Http\Controllers\ComplaintVerificationAttachmentController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\ContactCategoryController;
 use App\Http\Controllers\DepartmentController;
@@ -16,6 +17,7 @@ use App\Http\Controllers\SettingController;
 use App\Http\Controllers\SourceController;
 use App\Http\Controllers\UserController;
 use App\Http\Controllers\Revenue\RevenueComplaintActionController;
+use App\Http\Controllers\Revenue\RevenueComplaintAttachmentController;
 use App\Http\Controllers\Revenue\RevenueComplaintController;
 use App\Http\Controllers\Revenue\RevenueDashboardController;
 use App\Models\PermissionGroup;
@@ -51,11 +53,14 @@ Route::middleware('auth')->group(function () {
     Route::resource('complaints', ComplaintController::class)->only('index')->middleware('permission:Complaints Index');
     Route::resource('complaints', ComplaintController::class)->only(['create', 'store'])->middleware('permission:Register Complaint');
     Route::resource('complaints', ComplaintController::class)->only('show')->middleware('permission:Complaints Show');
-    Route::post('complaints/datatable', [ComplaintController::class, 'index'])->name('complaints.datatable');
+    Route::post('complaints/datatable', [ComplaintController::class, 'index'])->name('complaints.datatable')->middleware('permission:Complaints Index');
     Route::post('complaints/assign/{complaint}', [ComplaintController::class, 'assigned'])->name('complaints.assigned')->middleware('permission:Complaints Assigned');
     Route::post('complaints/transfer/{complaint}', [ComplaintController::class, 'transfer'])->name('complaints.transfer')->middleware('permission:Complaints Transfer');
     Route::get('complaints/reject/{complaint}', [ComplaintController::class, 'rejected'])->name('complaints.rejected')->middleware('permission:Complaints Rejected');
     Route::post('complaints/resolved/{complaint}', [ComplaintController::class, 'resolved'])->name('complaints.resolved')->middleware('permission:Complaints Resolved');
+    Route::post('complaints/{complaint}/verification/approve', [ComplaintController::class, 'approveVerification'])->name('complaints.verification.approve')->middleware('permission:Complaints Verify Resolution');
+    Route::post('complaints/{complaint}/verification/return', [ComplaintController::class, 'returnVerification'])->name('complaints.verification.return')->middleware('permission:Complaints Verify Resolution');
+    Route::get('complaints/{complaint}/verification-attachments/{attachment}', [ComplaintVerificationAttachmentController::class, 'show'])->whereNumber('attachment')->name('complaints.verification.attachments.show');
     Route::post('complaints/reopened/{complaint}', [ComplaintController::class, 'reopened'])->name('complaints.reopened')->middleware('permission:Complaints Reopened');
     Route::post('complaints/feedback/{complaint}', [ComplaintController::class, 'feedback'])->name('complaints.feedback')->middleware('permission:Complaints Feedback');
 
@@ -68,6 +73,7 @@ Route::middleware('auth')->group(function () {
         Route::post('complaints', [RevenueComplaintController::class, 'store'])->name('complaints.store')->middleware('permission:Land Revenue Matters Create|Revenue Matters Create');
         Route::get('complaints/search', [RevenueComplaintController::class, 'search'])->name('complaints.search')->middleware('permission:Land Revenue Matters Access|Land Revenue Matters Search|Revenue Matters Access');
         Route::get('complaints/{revenue_complaint}', [RevenueComplaintController::class, 'show'])->name('complaints.show');
+        Route::get('complaints/{revenue_complaint}/attachments/{attachment}', [RevenueComplaintAttachmentController::class, 'show'])->whereNumber('attachment')->name('complaints.attachments.show');
 
         // Revenue Complaint Actions
         Route::post('complaints/{revenue_complaint}/forward', [RevenueComplaintActionController::class, 'forward'])->name('complaints.forward')->middleware('permission:Land Revenue Matters Forward|Revenue Matters Forward');
@@ -82,8 +88,8 @@ Route::middleware('auth')->group(function () {
     Route::get('reports/summary', [ReportController::class, 'summary'])->name('reports.summary')->middleware('permission:Summary');
     Route::get('reports/pending-complaints', [ReportController::class, 'pendingComplaints'])->name('reports.pendingComplaints')->middleware('permission:Pending Complaints');
     Route::get('reports/resolved-complaints', [ReportController::class, 'resolvedComplaints'])->name('reports.resolvedComplaints')->middleware('permission:Resolved Complaints');
-    Route::get('reports/complaints-download', [ReportController::class, 'downloadView'])->name('reports.download');
-    Route::post('reports/complaints-download', [ReportController::class, 'downloadExport'])->name('reports.download.export');
+    Route::get('reports/complaints-download', [ReportController::class, 'downloadView'])->name('reports.download')->middleware('permission:Complaints Download');
+    Route::post('reports/complaints-download', [ReportController::class, 'downloadExport'])->name('reports.download.export')->middleware('permission:Complaints Download');
 
     # Users 
     Route::resource('users', UserController::class)->only('index')->middleware('permission:Users Index');
@@ -104,9 +110,11 @@ Route::middleware('auth')->group(function () {
     Route::get('categories/update-status/{category}', [CategoryController::class, 'updateStatus'])->name('categories.updateStatus');
 
     # Source 
-    Route::resource('sources', SourceController::class);
-    Route::post('sources/datatable', [SourceController::class, 'index'])->name('sources.datatable');
-    Route::get('sources/update-status/{source}', [SourceController::class, 'updateStatus'])->name('sources.updateStatus');
+    Route::middleware('permission:Sources Index')->group(function () {
+        Route::resource('sources', SourceController::class);
+        Route::post('sources/datatable', [SourceController::class, 'index'])->name('sources.datatable');
+        Route::get('sources/update-status/{source}', [SourceController::class, 'updateStatus'])->name('sources.updateStatus');
+    });
 
     # Contact Categories
     Route::resource('contact-categories', ContactCategoryController::class);

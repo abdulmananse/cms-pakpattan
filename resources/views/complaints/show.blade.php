@@ -56,6 +56,64 @@
                                             Complaint Details
                                         </div>
                                         <div class="card-body">
+                                            @if(Session::has('success'))
+                                                <div class="alert alert-success alert-dismissible fade show" role="alert">
+                                                    {{ Session::get('success') }}
+                                                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                                                </div>
+                                            @endif
+                                            @if(Session::has('error'))
+                                                <div class="alert alert-danger alert-dismissible fade show" role="alert">
+                                                    {{ Session::get('error') }}
+                                                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                                                </div>
+                                            @endif
+                                            @if(Session::has('warning'))
+                                                <div class="alert alert-warning alert-dismissible fade show" role="alert">
+                                                    {{ Session::get('warning') }}
+                                                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                                                </div>
+                                            @endif
+                                            @if($errors->any())
+                                                <div class="alert alert-danger alert-dismissible fade show" role="alert">
+                                                    <ul class="mb-0">
+                                                        @foreach($errors->all() as $error)
+                                                            <li>{{ $error }}</li>
+                                                        @endforeach
+                                                    </ul>
+                                                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                                                </div>
+                                            @endif
+
+                                            @if($complaint->isReturnedForRevision() && $complaint->latestSubmission && $complaint->latestSubmission->isReturned())
+                                                <div class="alert alert-danger border-start border-danger border-4">
+                                                    <h6 class="fw-bold mb-1">
+                                                        <i class="feather icon-corner-up-left me-1"></i>
+                                                        Returned by Supervisor for Revision (Submission #{{ $complaint->latestSubmission->submission_no }})
+                                                        @if($complaint->latestSubmission->is_super_admin_override)
+                                                            <span class="badge bg-warning text-dark ms-1">Super Admin Override</span>
+                                                        @endif
+                                                    </h6>
+                                                    <div class="small text-muted mb-1">
+                                                        Returned by <strong>{{ optional($complaint->latestSubmission->reviewedByUser)->official_label ?? 'Supervisor' }}</strong>
+                                                        on {{ $complaint->latestSubmission->reviewed_at ? $complaint->latestSubmission->reviewed_at->format('d M Y, h:i A') : '—' }}
+                                                    </div>
+                                                    <div class="urduLabel" style="white-space: pre-wrap;">{{ $complaint->latestSubmission->supervisor_remarks }}</div>
+                                                </div>
+                                            @endif
+
+                                            @if($complaint->isAwaitingVerification() && !$canReviewVerification)
+                                                <div class="alert alert-info border-start border-primary border-4">
+                                                    <i class="feather icon-clock me-1"></i>
+                                                    <strong>Awaiting Supervisor Verification:</strong>
+                                                    Department reply (Submission #{{ optional($complaint->latestSubmission)->submission_no ?? 1 }}) was submitted on
+                                                    <strong>{{ $complaint->submitted_for_verification_at ? $complaint->submitted_for_verification_at->format('d M Y, h:i A') : '—' }}</strong>
+                                                    and is pending review by
+                                                    <strong>{{ optional($complaintSource?->primarySupervisor)->official_label ?? 'Designated Source Supervisor' }}</strong>.
+                                                    Direct resolution is disabled until supervisor approval.
+                                                </div>
+                                            @endif
+
                                             <table class="table table-bordered align-middle">
                                             <tbody>
                                                 <tr>
@@ -211,6 +269,35 @@
                                                             </a>
                                                         @endif
 
+                                                        @if($complaint->complaint_status == 1 && isset($approvedVerificationAttachments) && $approvedVerificationAttachments->isNotEmpty())
+                                                            @if($complaint->attachment || $complaint->resolved_attachment)
+                                                                <img src="{{ asset('images/arrow.png') }}" alt="Arrow" style="border:none;width:50px;" />
+                                                            @endif
+                                                            @foreach($approvedVerificationAttachments as $att)
+                                                                @php
+                                                                    $resolvedExt = strtolower(pathinfo($att->file_path, PATHINFO_EXTENSION));
+                                                                    $videoExt = ['mp4', 'mov', 'avi', 'mkv', 'webm'];
+                                                                @endphp
+                                                                <a href="{{ $att->downloadUrl($complaint) }}" target="_blank" class="_ms-1" title="{{ $att->original_name }}">
+                                                                    @if($resolvedExt === 'pdf')
+                                                                        <img src="{{ asset('images/pdf_icon.png') }}" alt="PDF" />
+                                                                    @elseif(in_array($resolvedExt, ['doc', 'docx']))
+                                                                        <img src="{{ asset('images/doc_icon.jpg') }}" alt="Doc" />
+                                                                    @elseif(in_array($resolvedExt, ['ppt', 'pptx']))
+                                                                        <img src="{{ asset('images/pptx_icon.png') }}" alt="PPTX" />
+                                                                    @elseif(in_array($resolvedExt, $videoExt))
+                                                                        <img src="{{ asset('images/vlc_icon.png') }}" alt="Video" />
+                                                                    @elseif($att->isSafeImage())
+                                                                        <img src="{{ $att->downloadUrl($complaint, true) }}" alt="{{ $att->original_name }}" />
+                                                                    @else
+                                                                        <span class="btn btn-sm btn-outline-secondary">
+                                                                            <i class="feather icon-download me-1"></i>{{ $att->original_name }}
+                                                                        </span>
+                                                                    @endif
+                                                                </a>
+                                                            @endforeach
+                                                        @endif
+
                                                     </td>
                                                 </tr>
                                                 @if($complaint->transfer_from > 0)
@@ -233,6 +320,37 @@
                                                         @endif
                                                     </td>
                                                 </tr>
+                                                @endif
+
+                                                @if($showVerificationHistory)
+                                                <tr>
+                                                    <th>Source Verification</th>
+                                                    <td>
+                                                        @if($requiresVerification)
+                                                            <span class="badge bg-primary">Enabled</span>
+                                                        @else
+                                                            <span class="badge bg-secondary">Disabled (Historical/In-Flight)</span>
+                                                        @endif
+                                                        @if($complaint->verification_return_count > 0)
+                                                            <span class="badge bg-warning text-dark ms-1">Returned {{ $complaint->verification_return_count }}x</span>
+                                                        @endif
+                                                    </td>
+                                                    <th>Primary Supervisor</th>
+                                                    <td>{{ optional($complaintSource?->primarySupervisor)->official_label ?? '—' }}</td>
+                                                </tr>
+                                                @if($complaint->verified_at)
+                                                <tr>
+                                                    <th>Verified &amp; Approved By</th>
+                                                    <td>
+                                                        {{ optional($complaint->verifiedUser)->official_label ?? '—' }}
+                                                        @if($complaint->verified_via_override)
+                                                            <span class="badge bg-warning text-dark ms-1">Super Admin Override</span>
+                                                        @endif
+                                                    </td>
+                                                    <th>Verified At</th>
+                                                    <td>{{ $complaint->verified_at->format('d M Y, h:i A') }}</td>
+                                                </tr>
+                                                @endif
                                                 @endif
 
                                                 @if(in_array($complaint->complaint_status, [1, 3]))
@@ -335,11 +453,24 @@
                                         @endcan
 
                                         @canany(['Complaints Resolved'])
-                                            @if(in_array($complaint->complaint_status, [0, 3]) && $complaint->department_id != NULL && in_array($complaint->department_id, $user->departments->pluck('id')->toArray()))
-                                            {{-- @if(in_array($complaint->complaint_status, [0, 3]) && $complaint->department_id != NULL) --}}
+                                            @if($canSubmitResolution)
                                             {{ html()->form('POST', route('complaints.resolved', $complaint->uuid))->id('formValidation')->attribute('enctype', 'multipart/form-data')->open() }}
                                                 <div class="card-body row">
-                                                    <h4 class="form-label">Resolve Complaint</h4>
+                                                    @if($requiresVerification)
+                                                        <h4 class="form-label">
+                                                            {{ $complaint->isReturnedForRevision() ? 'Resubmit Revised Resolution for Supervisor Verification' : 'Submit Resolution for Supervisor Verification' }}
+                                                        </h4>
+                                                        <div class="col-12 mb-2">
+                                                            <div class="alert alert-primary py-2 px-3 mb-2">
+                                                                <i class="feather icon-shield me-1"></i>
+                                                                Supervisor verification is enabled for <strong>{{ optional($complaintSource)->name }}</strong>.
+                                                                Submitting this form will change status to <strong>Awaiting Supervisor Verification</strong> for review by
+                                                                <strong>{{ optional($complaintSource?->primarySupervisor)->official_label ?? 'the designated supervisor' }}</strong>.
+                                                            </div>
+                                                        </div>
+                                                    @else
+                                                        <h4 class="form-label">Resolve Complaint</h4>
+                                                    @endif
                                                     <div class="form-group col-md-3">
                                                         {{ html()->label()->for('attachment')->text('Attachment 1')->class('form-label required-input') }} <br/>
                                                         {{ html()->file('attachment')->required() }}
@@ -353,11 +484,18 @@
                                                     <div class="form-group col-md-6"></div>
                                                     <div class="form-group col-md-6">
                                                         {{ html()->label()->for('remarks')->text('Remarks')->class('form-label required-input') }}
-                                                        {{ html()->textarea('remarks', null)->class('form-control')->placeholder('Remarks')->required()->maxlength(1200) }}
+                                                        {{ html()->textarea('remarks', old('remarks'))->class('form-control')->placeholder('Remarks')->required()->maxlength(1200) }}
                                                         {!! $errors->first('remarks', '<label class="error">:message</label>') !!}
                                                     </div>
                                                     <div class="card-footer d-flex justify-content-end">
-                                                        <button type="submit" class="btn btn-success mr-2">Resolved</button>
+                                                        @if($requiresVerification)
+                                                            <button type="submit" class="btn btn-primary mr-2">
+                                                                <i class="feather icon-send me-1"></i>
+                                                                {{ $complaint->isReturnedForRevision() ? 'Resubmit for Verification' : 'Submit for Verification' }}
+                                                            </button>
+                                                        @else
+                                                            <button type="submit" class="btn btn-success mr-2">Resolved</button>
+                                                        @endif
                                                     </div>
                                                 </div>
                                             {{ html()->form()->close() }}
@@ -408,6 +546,14 @@
                                         @endcan
 
                                     </div>
+
+                                    @if($canReviewVerification)
+                                        @include('complaints.partials.verification-review-card')
+                                    @endif
+
+                                    @if($showVerificationHistory)
+                                        @include('complaints.partials.audit-history')
+                                    @endif
                                 <!-- [ basic-table ] end -->
                             </div>
                             <!-- [ Main Content ] end -->

@@ -6,17 +6,19 @@ use App\Enums\RevenueComplaintStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Revenue\StoreRevenueComplaintRequest;
 use App\Models\RevenueComplaint;
-use App\Models\RevenueComplaintAttachment;
 use App\Models\RevenueComplaintLog;
 use App\Models\User;
+use App\Services\Revenue\RevenueAttachmentStorage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
 use Spatie\Permission\Models\Role;
 
 class RevenueComplaintController extends Controller
 {
+    public function __construct(protected RevenueAttachmentStorage $attachmentStorage)
+    {
+    }
     public function index(Request $request)
     {
         $user = Auth::user();
@@ -196,48 +198,51 @@ class RevenueComplaintController extends Controller
     public function store(StoreRevenueComplaintRequest $request)
     {
         $user = Auth::user();
+        $storedPrivatePaths = [];
 
-        $complaint = DB::transaction(function () use ($request, $user) {
-            $complaint = RevenueComplaint::create([
-                'citizen_name' => $request->citizen_name,
-                'father_husband_name' => $request->father_husband_name,
-                'cnic' => $request->cnic,
-                'contact_number' => $request->contact_number,
-                'address' => $request->address,
-                'tehsil' => $request->tehsil,
-                'subject' => $request->subject,
-                'description' => $request->description,
-                'status' => RevenueComplaintStatus::OPEN,
-                'creator_id' => $user->id,
-                'current_holder_id' => $user->id,
-                'custody_stack' => [$user->id],
-            ]);
+        try {
+            $complaint = DB::transaction(function () use ($request, $user, &$storedPrivatePaths) {
+                $complaint = RevenueComplaint::create([
+                    'citizen_name' => $request->citizen_name,
+                    'father_husband_name' => $request->father_husband_name,
+                    'cnic' => $request->cnic,
+                    'contact_number' => $request->contact_number,
+                    'address' => $request->address,
+                    'tehsil' => $request->tehsil,
+                    'subject' => $request->subject,
+                    'description' => $request->description,
+                    'status' => RevenueComplaintStatus::OPEN,
+                    'creator_id' => $user->id,
+                    'current_holder_id' => $user->id,
+                    'custody_stack' => [$user->id],
+                ]);
 
-            $log = RevenueComplaintLog::create([
-                'revenue_complaint_id' => $complaint->id,
-                'user_id' => $user->id,
-                'action' => 'created',
-                'comments' => 'Complaint registered in Revenue Department Matters.',
-            ]);
+                $log = RevenueComplaintLog::create([
+                    'revenue_complaint_id' => $complaint->id,
+                    'user_id' => $user->id,
+                    'action' => 'created',
+                    'comments' => 'Complaint registered in Revenue Department Matters.',
+                ]);
 
-            if ($request->hasFile('attachments')) {
-                foreach ($request->file('attachments') as $file) {
-                    $path = $file->store('revenue-matters/complaints', 'public');
-                    RevenueComplaintAttachment::create([
-                        'revenue_complaint_id' => $complaint->id,
-                        'revenue_complaint_log_id' => $log->id,
-                        'user_id' => $user->id,
-                        'file_path' => $path,
-                        'original_name' => $file->getClientOriginalName(),
-                        'file_size' => $file->getSize(),
-                        'mime_type' => $file->getMimeType(),
-                        'attachment_type' => 'initial',
-                    ]);
+                if ($request->hasFile('attachments')) {
+                    foreach ($request->file('attachments') as $file) {
+                        $this->attachmentStorage->storePrivate(
+                            $file,
+                            $complaint,
+                            $log,
+                            $user->id,
+                            'initial',
+                            $storedPrivatePaths
+                        );
+                    }
                 }
-            }
 
-            return $complaint;
-        });
+                return $complaint;
+            });
+        } catch (\Throwable $e) {
+            $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
+            throw $e;
+        }
 
         $complaint->refresh();
 

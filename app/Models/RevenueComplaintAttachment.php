@@ -2,8 +2,8 @@
 
 namespace App\Models;
 
+use App\Services\Revenue\RevenueAttachmentStorage;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Facades\Storage;
 
 class RevenueComplaintAttachment extends Model
 {
@@ -33,19 +33,44 @@ class RevenueComplaintAttachment extends Model
         return $this->belongsTo(User::class, 'user_id');
     }
 
+    public function isPrivatePath(): bool
+    {
+        return RevenueAttachmentStorage::isSafePrivatePath((string) $this->file_path);
+    }
+
+    public function isSafeImage(): bool
+    {
+        $extension = strtolower(pathinfo((string) $this->file_path, PATHINFO_EXTENSION));
+        return in_array($extension, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true);
+    }
+
+    public function downloadUrl(?RevenueComplaint $complaint = null, bool $inline = false): string
+    {
+        $targetComplaint = $complaint ?? $this->complaint;
+        if (!$targetComplaint) {
+            return '#';
+        }
+
+        $params = [
+            'revenue_complaint' => $targetComplaint->uuid,
+            'attachment' => $this->id,
+        ];
+
+        if ($inline && $this->isSafeImage()) {
+            $params['inline'] = 1;
+        }
+
+        return route('revenue-matters.complaints.attachments.show', $params);
+    }
+
     public function getUrlAttribute(): string
     {
-        return Storage::disk('public')->url($this->file_path);
+        return $this->downloadUrl();
     }
 
     public function isImage(): bool
     {
-        if ($this->mime_type && str_starts_with($this->mime_type, 'image/')) {
-            return true;
-        }
-
-        $extension = strtolower(pathinfo($this->file_path, PATHINFO_EXTENSION));
-        return in_array($extension, ['jpg', 'jpeg', 'png', 'gif', 'webp']);
+        return $this->isSafeImage();
     }
 
     public function formattedSize(): string

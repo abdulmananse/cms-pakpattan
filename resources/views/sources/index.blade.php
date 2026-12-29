@@ -11,7 +11,7 @@
                 <div class="col-xl-12 col-md-12">
                     <div class="card user-profile-list">
                         <div class="card-body-dd">
-                            <x-table :keys="['Name', 'Ordering', 'Status', '']"></x-table>
+                            <x-table :keys="['Name', 'Ordering', 'Verification', 'Primary Supervisor', 'Status', '']"></x-table>
                         </div>
                     </div>
                 </div>
@@ -30,6 +30,16 @@
                     },
                     {
                         data: 'ordering'
+                    },
+                    {
+                        data: 'requires_verification',
+                        orderable: true,
+                        searchable: false
+                    },
+                    {
+                        data: 'primary_supervisor',
+                        orderable: false,
+                        searchable: false
                     },
                     {
                         data: 'is_active',

@@ -165,7 +165,7 @@
                                     </h6>
                                     <div class="d-flex flex-wrap gap-2">
                                         @foreach($initialAttachments as $att)
-                                            <a href="{{ asset('storage/' . $att->file_path) }}" target="_blank" 
+                                            <a href="{{ $att->downloadUrl($complaint) }}" target="_blank" 
                                                class="btn btn-outline-secondary bg-white d-inline-flex align-items-center"
                                                style="font-size: 15.5px; padding: 0.45rem 0.85rem;">
                                                 <i class="feather icon-file me-1"></i>
@@ -190,7 +190,7 @@
                                     @endphp
                                     @if($closingAtt)
                                         <div class="mt-2">
-                                            <a href="{{ asset('storage/' . $closingAtt->file_path) }}" target="_blank" 
+                                            <a href="{{ $closingAtt->downloadUrl($complaint) }}" target="_blank" 
                                                class="btn btn-outline-success bg-white d-inline-flex align-items-center"
                                                style="font-size: 15.5px; padding: 0.45rem 0.85rem;">
                                                 <i class="feather icon-download me-1"></i> <span class="fw-semibold">{{ $closingAtt->original_name }}</span>

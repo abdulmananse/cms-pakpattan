@@ -182,6 +182,34 @@
                                             @endif
                                         </a>
                                     @endif
+                                    @if(isset($approvedVerificationAttachments) && $approvedVerificationAttachments->isNotEmpty())
+                                        @if($complaint->attachment)
+                                            <img src="{{ asset('images/arrow.png') }}" alt="Arrow" style="border:none;width:50px;margin-inline-start: 1rem;" />
+                                        @endif
+                                        @foreach($approvedVerificationAttachments as $att)
+                                            @php
+                                                $resolvedExt = strtolower(pathinfo($att->file_path, PATHINFO_EXTENSION));
+                                                $videoExt = ['mp4', 'mov', 'avi', 'mkv', 'webm'];
+                                            @endphp
+                                            <a href="{{ $att->downloadUrl($complaint) }}" target="_blank" class="ms-5" title="{{ $att->original_name }}">
+                                                @if($resolvedExt === 'pdf')
+                                                    <img src="{{ asset('images/pdf_icon.png') }}" width="120" alt="PDF" />
+                                                @elseif(in_array($resolvedExt, ['doc', 'docx']))
+                                                    <img src="{{ asset('images/doc_icon.jpg') }}" width="120" alt="Doc" />
+                                                @elseif(in_array($resolvedExt, ['ppt', 'pptx']))
+                                                    <img src="{{ asset('images/pptx_icon.png') }}" width="120" alt="PPTX" />
+                                                @elseif(in_array($resolvedExt, $videoExt))
+                                                    <img src="{{ asset('images/vlc_icon.png') }}" width="120" alt="Video" />
+                                                @elseif($att->isSafeImage())
+                                                    <img src="{{ $att->downloadUrl($complaint, true) }}" width="120" alt="{{ $att->original_name }}" />
+                                                @else
+                                                    <span class="inline-flex items-center px-3 py-2 text-xs font-medium text-gray-700 bg-gray-100 border border-gray-300 rounded-md">
+                                                        Download {{ $att->original_name }}
+                                                    </span>
+                                                @endif
+                                            </a>
+                                        @endforeach
+                                    @endif
                                 </div>
                             </td>
                         </tr>
@@ -201,6 +229,17 @@
                                 @if($complaint->assigned_at)
                                 {{ date('d M h:i A', strtotime($complaint->assigned_at)) }}
                                 @endif
+                            </td>
+                        </tr>
+                        @endif
+
+                        @if($complaint->complaint_status == 5)
+                        <tr class="border-b border-gray-200 dark:border-gray-700">
+                            <th scope="row" class="px-6 py-4 font-medium text-gray-900 whitespace-nowrap bg-gray-50 dark:text-white dark:bg-gray-800">
+                                Verification Status
+                            </th>
+                            <td class="px-6 py-4 text-blue-700 font-medium" colspan="3">
+                                Your complaint resolution is currently under supervisor verification. Resolution details and supporting evidence will be visible once final approval is completed.
                             </td>
                         </tr>
                         @endif
