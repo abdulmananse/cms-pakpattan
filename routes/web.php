@@ -17,6 +17,7 @@ use App\Http\Controllers\SettingController;
 use App\Http\Controllers\SourceController;
 use App\Http\Controllers\UserController;
 use App\Http\Controllers\Revenue\RevenueComplaintActionController;
+use App\Http\Controllers\Revenue\RevenueComplaintAttachmentController;
 use App\Http\Controllers\Revenue\RevenueComplaintController;
 use App\Http\Controllers\Revenue\RevenueDashboardController;
 use App\Models\PermissionGroup;
@@ -72,6 +73,7 @@ Route::middleware('auth')->group(function () {
         Route::post('complaints', [RevenueComplaintController::class, 'store'])->name('complaints.store')->middleware('permission:Land Revenue Matters Create|Revenue Matters Create');
         Route::get('complaints/search', [RevenueComplaintController::class, 'search'])->name('complaints.search')->middleware('permission:Land Revenue Matters Access|Land Revenue Matters Search|Revenue Matters Access');
         Route::get('complaints/{revenue_complaint}', [RevenueComplaintController::class, 'show'])->name('complaints.show');
+        Route::get('complaints/{revenue_complaint}/attachments/{attachment}', [RevenueComplaintAttachmentController::class, 'show'])->whereNumber('attachment')->name('complaints.attachments.show');
 
         // Revenue Complaint Actions
         Route::post('complaints/{revenue_complaint}/forward', [RevenueComplaintActionController::class, 'forward'])->name('complaints.forward')->middleware('permission:Land Revenue Matters Forward|Revenue Matters Forward');

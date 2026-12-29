@@ -45,7 +45,7 @@
                         </small>
                         <div class="d-flex flex-wrap gap-2">
                             @foreach($log->attachments as $att)
-                                <a href="{{ asset('storage/' . $att->file_path) }}" target="_blank" 
+                                <a href="{{ $att->downloadUrl($complaint) }}" target="_blank" 
                                    class="btn btn-sm btn-outline-secondary d-inline-flex align-items-center bg-white"
                                    style="font-size: 15px; padding: 0.4rem 0.75rem;">
                                     <i class="feather icon-file me-1"></i>

@@ -108,6 +108,7 @@ class RevenueDepartmentMattersTest extends TestCase
     public function complaint_can_be_lodged_with_formatted_cnic_and_initial_attachment()
     {
         Storage::fake('public');
+        Storage::fake('local');
 
         $response = $this->actingAs($this->officerA)->post(route('revenue-matters.complaints.store'), [
             'citizen_name' => 'Muhammad Ali',

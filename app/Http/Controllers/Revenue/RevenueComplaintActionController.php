@@ -10,14 +10,17 @@ use App\Http\Requests\Revenue\ForwardRevenueComplaintRequest;
 use App\Http\Requests\Revenue\ReopenRevenueComplaintRequest;
 use App\Http\Requests\Revenue\SendBackRevenueComplaintRequest;
 use App\Models\RevenueComplaint;
-use App\Models\RevenueComplaintAttachment;
 use App\Models\RevenueComplaintLog;
 use App\Models\User;
+use App\Services\Revenue\RevenueAttachmentStorage;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
 class RevenueComplaintActionController extends Controller
 {
+    public function __construct(protected RevenueAttachmentStorage $attachmentStorage)
+    {
+    }
     /**
      * Forward the complaint to another authorized Revenue officer.
      */
@@ -25,41 +28,44 @@ class RevenueComplaintActionController extends Controller
     {
         $user = Auth::user();
         $recipient = User::findOrFail($request->recipient_id);
+        $storedPrivatePaths = [];
 
-        DB::transaction(function () use ($request, $revenue_complaint, $user, $recipient) {
-            $stack = $revenue_complaint->custody_stack ?? [];
-            $stack[] = (int) $recipient->id;
+        try {
+            DB::transaction(function () use ($request, $revenue_complaint, $user, $recipient, &$storedPrivatePaths) {
+                $stack = $revenue_complaint->custody_stack ?? [];
+                $stack[] = (int) $recipient->id;
 
-            $revenue_complaint->custody_stack = $stack;
-            $revenue_complaint->current_holder_id = $recipient->id;
-            $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
-            $revenue_complaint->save();
+                $revenue_complaint->custody_stack = $stack;
+                $revenue_complaint->current_holder_id = $recipient->id;
+                $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
+                $revenue_complaint->save();
 
-            $log = RevenueComplaintLog::create([
-                'revenue_complaint_id' => $revenue_complaint->id,
-                'user_id' => $user->id,
-                'action' => 'forwarded',
-                'from_user_id' => $user->id,
-                'to_user_id' => $recipient->id,
-                'comments' => $request->instructions,
-            ]);
+                $log = RevenueComplaintLog::create([
+                    'revenue_complaint_id' => $revenue_complaint->id,
+                    'user_id' => $user->id,
+                    'action' => 'forwarded',
+                    'from_user_id' => $user->id,
+                    'to_user_id' => $recipient->id,
+                    'comments' => $request->instructions,
+                ]);
 
-            if ($request->hasFile('attachments')) {
-                foreach ($request->file('attachments') as $file) {
-                    $path = $file->store('revenue-matters/forwarding', 'public');
-                    RevenueComplaintAttachment::create([
-                        'revenue_complaint_id' => $revenue_complaint->id,
-                        'revenue_complaint_log_id' => $log->id,
-                        'user_id' => $user->id,
-                        'file_path' => $path,
-                        'original_name' => $file->getClientOriginalName(),
-                        'file_size' => $file->getSize(),
-                        'mime_type' => $file->getMimeType(),
-                        'attachment_type' => 'forwarding',
-                    ]);
+                if ($request->hasFile('attachments')) {
+                    foreach ($request->file('attachments') as $file) {
+                        $this->attachmentStorage->storePrivate(
+                            $file,
+                            $revenue_complaint,
+                            $log,
+                            $user->id,
+                            'forwarding',
+                            $storedPrivatePaths
+                        );
+                    }
                 }
-            }
-        });
+            });
+        } catch (\Throwable $e) {
+            $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
+            throw $e;
+        }
 
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
             ->with('success', "Complaint forwarded to {$recipient->official_label} successfully.");
@@ -78,41 +84,45 @@ class RevenueComplaintActionController extends Controller
                 ->with('error', 'Cannot send back: You are the root creator of this complaint.');
         }
 
-        DB::transaction(function () use ($request, $revenue_complaint, $user, $stack) {
-            // Pop current holder from custody stack
-            array_pop($stack);
-            $previousHolderId = (int) end($stack);
+        $storedPrivatePaths = [];
 
-            $revenue_complaint->custody_stack = array_values($stack);
-            $revenue_complaint->current_holder_id = $previousHolderId;
-            $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
-            $revenue_complaint->save();
+        try {
+            DB::transaction(function () use ($request, $revenue_complaint, $user, $stack, &$storedPrivatePaths) {
+                // Pop current holder from custody stack
+                array_pop($stack);
+                $previousHolderId = (int) end($stack);
 
-            $log = RevenueComplaintLog::create([
-                'revenue_complaint_id' => $revenue_complaint->id,
-                'user_id' => $user->id,
-                'action' => 'sent_back',
-                'from_user_id' => $user->id,
-                'to_user_id' => $previousHolderId,
-                'comments' => $request->report,
-            ]);
+                $revenue_complaint->custody_stack = array_values($stack);
+                $revenue_complaint->current_holder_id = $previousHolderId;
+                $revenue_complaint->status = RevenueComplaintStatus::IN_PROCESS;
+                $revenue_complaint->save();
 
-            if ($request->hasFile('attachments')) {
-                foreach ($request->file('attachments') as $file) {
-                    $path = $file->store('revenue-matters/send-back', 'public');
-                    RevenueComplaintAttachment::create([
-                        'revenue_complaint_id' => $revenue_complaint->id,
-                        'revenue_complaint_log_id' => $log->id,
-                        'user_id' => $user->id,
-                        'file_path' => $path,
-                        'original_name' => $file->getClientOriginalName(),
-                        'file_size' => $file->getSize(),
-                        'mime_type' => $file->getMimeType(),
-                        'attachment_type' => 'send_back',
-                    ]);
+                $log = RevenueComplaintLog::create([
+                    'revenue_complaint_id' => $revenue_complaint->id,
+                    'user_id' => $user->id,
+                    'action' => 'sent_back',
+                    'from_user_id' => $user->id,
+                    'to_user_id' => $previousHolderId,
+                    'comments' => $request->report,
+                ]);
+
+                if ($request->hasFile('attachments')) {
+                    foreach ($request->file('attachments') as $file) {
+                        $this->attachmentStorage->storePrivate(
+                            $file,
+                            $revenue_complaint,
+                            $log,
+                            $user->id,
+                            'send_back',
+                            $storedPrivatePaths
+                        );
+                    }
                 }
-            }
-        });
+            });
+        } catch (\Throwable $e) {
+            $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
+            throw $e;
+        }
 
         $prevUser = User::find($revenue_complaint->current_holder_id);
         $prevLabel = $prevUser ? $prevUser->official_label : 'previous holder';
@@ -127,31 +137,34 @@ class RevenueComplaintActionController extends Controller
     public function addComment(AddRevenueCommentRequest $request, RevenueComplaint $revenue_complaint)
     {
         $user = Auth::user();
+        $storedPrivatePaths = [];
 
-        DB::transaction(function () use ($request, $revenue_complaint, $user) {
-            $log = RevenueComplaintLog::create([
-                'revenue_complaint_id' => $revenue_complaint->id,
-                'user_id' => $user->id,
-                'action' => 'comment_added',
-                'comments' => $request->comment,
-            ]);
+        try {
+            DB::transaction(function () use ($request, $revenue_complaint, $user, &$storedPrivatePaths) {
+                $log = RevenueComplaintLog::create([
+                    'revenue_complaint_id' => $revenue_complaint->id,
+                    'user_id' => $user->id,
+                    'action' => 'comment_added',
+                    'comments' => $request->comment,
+                ]);
 
-            if ($request->hasFile('attachments')) {
-                foreach ($request->file('attachments') as $file) {
-                    $path = $file->store('revenue-matters/comments', 'public');
-                    RevenueComplaintAttachment::create([
-                        'revenue_complaint_id' => $revenue_complaint->id,
-                        'revenue_complaint_log_id' => $log->id,
-                        'user_id' => $user->id,
-                        'file_path' => $path,
-                        'original_name' => $file->getClientOriginalName(),
-                        'file_size' => $file->getSize(),
-                        'mime_type' => $file->getMimeType(),
-                        'attachment_type' => 'comment',
-                    ]);
+                if ($request->hasFile('attachments')) {
+                    foreach ($request->file('attachments') as $file) {
+                        $this->attachmentStorage->storePrivate(
+                            $file,
+                            $revenue_complaint,
+                            $log,
+                            $user->id,
+                            'comment',
+                            $storedPrivatePaths
+                        );
+                    }
                 }
-            }
-        });
+            });
+        } catch (\Throwable $e) {
+            $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
+            throw $e;
+        }
 
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
             ->with('success', 'Progress comment recorded successfully.');
@@ -163,36 +176,38 @@ class RevenueComplaintActionController extends Controller
     public function close(CloseRevenueComplaintRequest $request, RevenueComplaint $revenue_complaint)
     {
         $user = Auth::user();
+        $storedPrivatePaths = [];
 
-        DB::transaction(function () use ($request, $revenue_complaint, $user) {
-            $revenue_complaint->status = RevenueComplaintStatus::CLOSED;
-            $revenue_complaint->closed_by = $user->id;
-            $revenue_complaint->closed_at = now();
-            $revenue_complaint->closing_comments = $request->closing_comments;
-            $revenue_complaint->save();
+        try {
+            DB::transaction(function () use ($request, $revenue_complaint, $user, &$storedPrivatePaths) {
+                $revenue_complaint->status = RevenueComplaintStatus::CLOSED;
+                $revenue_complaint->closed_by = $user->id;
+                $revenue_complaint->closed_at = now();
+                $revenue_complaint->closing_comments = $request->closing_comments;
+                $revenue_complaint->save();
 
-            $log = RevenueComplaintLog::create([
-                'revenue_complaint_id' => $revenue_complaint->id,
-                'user_id' => $user->id,
-                'action' => 'closed',
-                'comments' => $request->closing_comments,
-            ]);
-
-            if ($request->hasFile('attachment')) {
-                $file = $request->file('attachment');
-                $path = $file->store('revenue-matters/closing', 'public');
-                RevenueComplaintAttachment::create([
+                $log = RevenueComplaintLog::create([
                     'revenue_complaint_id' => $revenue_complaint->id,
-                    'revenue_complaint_log_id' => $log->id,
                     'user_id' => $user->id,
-                    'file_path' => $path,
-                    'original_name' => $file->getClientOriginalName(),
-                    'file_size' => $file->getSize(),
-                    'mime_type' => $file->getMimeType(),
-                    'attachment_type' => 'closing',
+                    'action' => 'closed',
+                    'comments' => $request->closing_comments,
                 ]);
-            }
-        });
+
+                if ($request->hasFile('attachment')) {
+                    $this->attachmentStorage->storePrivate(
+                        $request->file('attachment'),
+                        $revenue_complaint,
+                        $log,
+                        $user->id,
+                        'closing',
+                        $storedPrivatePaths
+                    );
+                }
+            });
+        } catch (\Throwable $e) {
+            $this->attachmentStorage->cleanupStoredFiles($storedPrivatePaths);
+            throw $e;
+        }
 
         return redirect()->route('revenue-matters.complaints.show', $revenue_complaint)
             ->with('success', "Complaint {$revenue_complaint->complaint_number} closed successfully.");
